@@ -99,7 +99,8 @@ Requests targeting supported Gemini 4 models on `vertexai` or `makersuite` are r
 
 ### 3.1 Parameter Normalization & Non-Streaming Fields
 
-- `reasoning_effort` values `"off"` and `"none"` are mapped to Gemini thinking level `"LOW"` (matching `"min"` / `"minimal"` / `"low"`).
+- `reasoning_effort` values `"off"`, `"none"`, `"min"`, and `"minimal"` map to Gemini thinking level `"LOW"` and force `thinkingConfig.includeThoughts` to `false` (even when `include_reasoning` is `true`). Other effort values (`"auto"`, `"low"`, `"medium"`, `"high"`, `"max"`) preserve `includeThoughts: Boolean(include_reasoning)`.
+- Assistant prefill (a converted prompt ending with a `model` turn) is rejected with `400 GEMINI4_PREFILL_UNSUPPORTED` unless the request is an explicit continuation (`type: 'continue'` or `continue_prefill: true`), in which case a continuation `user` turn is appended. Requests using `custom_prompt_post_processing: 'single'` convert the prompt into a single `user` turn before this check and succeed normally.
 - OpenAI-style `tool.function.strict` is stripped from function declarations before forwarding to Google's native API.
 - Non-streaming responses preserve existing native fields (`candidates`, `usageMetadata`, `responseContent`, `nativeGeminiSignature`) and additionally populate:
   - `choices[0].finish_reason`: normalized to `'stop' | 'length' | 'tool_calls' | 'content_filter' | null`.
