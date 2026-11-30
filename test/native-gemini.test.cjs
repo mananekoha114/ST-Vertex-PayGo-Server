@@ -6,7 +6,7 @@ const { buildNativeGeminiBody, createNativeGeminiHandler, wrapToolMetadata } = r
 const fixture = { model: 'gemini-4-argon', chat_completion_source: 'makersuite', max_tokens: 1024, messages: [{role:'user',content:'Hello'}] };
 const runtime = { async getNativeGeminiHelpers() { return { GEMINI_SAFETY: [{category:'safe'}], VERTEX_SAFETY: [], convertGooglePrompt(messages) { return { contents: messages.map(message => ({ role: message.role === 'assistant' ? 'model' : 'user', parts: message.tool_calls ? message.tool_calls.map(call => ({functionCall:{name:call.function.name,args:{}},thoughtSignature:call.signature})) : message.tool_call_id ? [{functionResponse:{name:'test',response:{}}}] : [{text:message.content}] })), system_instruction:{parts:[]} }; } }; } };
 test('Argon thinking configuration and continuation preserve requested cap', async () => {
-    const body = await buildNativeGeminiBody({...fixture, reasoning_effort:'medium',include_reasoning:true,temperature:0.2,top_p:0.1, messages:[{role:'assistant',content:'Before'}]},runtime);
+    const body = await buildNativeGeminiBody({...fixture, type:'continue', reasoning_effort:'medium',include_reasoning:true,temperature:0.2,top_p:0.1, messages:[{role:'assistant',content:'Before'}]},runtime);
     assert.deepEqual(body.generationConfig,{maxOutputTokens:1024,thinkingConfig:{includeThoughts:true,thinkingLevel:'MEDIUM'}});
     assert.equal(body.contents[0].parts[0].text,'Before'); assert.equal(body.contents[1].role,'user');
     assert.deepEqual((await buildNativeGeminiBody({...fixture,reasoning_effort:'auto'},runtime)).generationConfig.thinkingConfig,{includeThoughts:false});
@@ -45,7 +45,7 @@ test('actual host converter fixture preserves separate signed assistant parts an
     assert.ok(start>=0 && end>start);
     const converter=vm.runInNewContext('('+source.slice(start,end).replace('export function','function')+')',{enableThoughtSignatures:true,GEMINI_MEDIA_RESOLUTION:{},tryParse:JSON.parse});
     const actual={async getNativeGeminiHelpers(){return {convertGooglePrompt:converter,GEMINI_SAFETY:[],VERTEX_SAFETY:[]};}};
-    const body=await buildNativeGeminiBody({...fixture,messages:[{role:'user',content:'same'},{role:'assistant',content:'same',signature:'one'},{role:'assistant',content:[{type:'text',text:'same'},{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}],signature:'two'}]},actual);
+    const body=await buildNativeGeminiBody({...fixture,messages:[{role:'user',content:'same'},{role:'assistant',content:'same',signature:'one'},{role:'assistant',content:[{type:'text',text:'same'},{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}],signature:'two'},{role:'user',content:'next'}]},actual);
     assert.equal(body.contents[0].parts[0].thoughtSignature,undefined);
     const signed=body.contents[1].parts.filter(part=>part.thoughtSignature);
     assert.deepEqual(JSON.parse(JSON.stringify(signed.map(part=>[part.text,part.thoughtSignature]))),[['same','one'],['same','two']]);
@@ -82,10 +82,10 @@ function loadHostFixture(t) {
 test('text metadata restores every part signature and rejects edits or different roles',async t=>{
     const helpers=loadHostFixture(t);if(!helpers)return;const actual={async getNativeGeminiHelpers(){return helpers;}};
     const {packTextSignature}=require('../src/native-gemini.cjs');const signature=packTextSignature([{text:'first',thoughtSignature:'one'},{text:'second',thoughtSignature:'two'}]);
-    const body=await buildNativeGeminiBody({...fixture,messages:[{role:'assistant',content:'firstsecond',signature}]},actual);
+    const body=await buildNativeGeminiBody({...fixture,messages:[{role:'assistant',content:'firstsecond',signature},{role:'user',content:'next'}]},actual);
     assert.deepEqual(JSON.parse(JSON.stringify(body.contents[0].parts)),[{text:'first',thoughtSignature:'one'},{text:'second',thoughtSignature:'two'}]);
     for (const message of [{role:'assistant',content:'firstsecond edited',signature},{role:'user',content:'firstsecond',signature}]) {
-        const changed=await buildNativeGeminiBody({...fixture,messages:[message]},actual);assert.equal(changed.contents[0].parts.some(part=>part.thoughtSignature),false);
+        const changed=await buildNativeGeminiBody({...fixture,messages:[message,{role:'user',content:'next'}]},actual);assert.equal(changed.contents[0].parts.some(part=>part.thoughtSignature),false);
     }
 });
 test('actual custom prompt postprocessing runs before Google conversion',async t=>{
@@ -291,4 +291,88 @@ test('pre-header streaming errors return HTTP 502 JSON without committing SSE he
     // 3. Stream breaks before emitting any frame.
     const earlyBreak = await runPreHeaderError(sseHandler([], { fail: new Error('socket reset') }));
     assert.equal(earlyBreak.error.code, 'NATIVE_GEMINI_FAILED');
+});
+
+test('trailing assistant message is rejected unless continuation or single post-processing is active', async () => {
+    const { PluginError } = require('../src/errors.cjs');
+    const prefillMessages = [{ role: 'user', content: 'Hello' }, { role: 'assistant', content: 'Prefill' }];
+
+    // Non-continue trailing assistant throws 400 GEMINI4_PREFILL_UNSUPPORTED.
+    await assert.rejects(
+        buildNativeGeminiBody({ ...fixture, messages: prefillMessages }, runtime),
+        error => error instanceof PluginError
+            && error.status === 400
+            && error.code === 'GEMINI4_PREFILL_UNSUPPORTED'
+            && /assistant prefill/i.test(error.message),
+    );
+
+    // Handler returns HTTP 400 JSON before touching upstream (including stream: true).
+    let fetched = false;
+    const handler = createNativeGeminiHandler({
+        runtime,
+        loopbackTransport: { baseUrl: 'http://127.0.0.1:1234' },
+        fetchImpl: () => { fetched = true; },
+    });
+    const headers = {};
+    const res = Object.assign(response(), { setHeader(name, value) { headers[name] = value; } });
+    await handler(request({ ...fixture, stream: true, messages: prefillMessages, ...target }), res);
+    assert.equal(fetched, false);
+    assert.equal(headers['Content-Type'], undefined);
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.data.error.code, 'GEMINI4_PREFILL_UNSUPPORTED');
+
+    // Explicit type: 'continue' appends the continuation user prompt.
+    const expectedPrompt = 'Continue the previous assistant response from where it stopped, without repeating previous content.';
+    const byType = await buildNativeGeminiBody({ ...fixture, type: 'continue', messages: prefillMessages }, runtime);
+    assert.equal(byType.contents.length, 3);
+    assert.deepEqual(byType.contents[2], { role: 'user', parts: [{ text: expectedPrompt }] });
+
+    // Explicit continue_prefill: true appends the continuation user prompt when ending with model.
+    const byFlag = await buildNativeGeminiBody({ ...fixture, continue_prefill: true, messages: prefillMessages }, runtime);
+    assert.equal(byFlag.contents.length, 3);
+    assert.deepEqual(byFlag.contents[2], { role: 'user', parts: [{ text: expectedPrompt }] });
+
+    // continue_prefill: true does not append an extra user turn if prompt already ends with user.
+    const userEnding = await buildNativeGeminiBody({ ...fixture, continue_prefill: true, messages: [{ role: 'user', content: 'Hello' }] }, runtime);
+    assert.equal(userEnding.contents.length, 1);
+
+    // custom_prompt_post_processing: 'single' converts trailing assistant into a user message before the check.
+    const singleRuntime = {
+        async getNativeGeminiHelpers() {
+            const base = await runtime.getNativeGeminiHelpers();
+            return {
+                ...base,
+                postProcessPrompt(messages, mode) {
+                    assert.equal(mode, 'single');
+                    return [{ role: 'user', content: messages.map(m => `${m.role}: ${m.content}`).join('\n\n') }];
+                },
+            };
+        },
+    };
+    const singleBody = await buildNativeGeminiBody({ ...fixture, custom_prompt_post_processing: 'single', messages: prefillMessages }, singleRuntime);
+    assert.equal(singleBody.contents.length, 1);
+    assert.equal(singleBody.contents[0].role, 'user');
+    assert.match(singleBody.contents[0].parts[0].text, /assistant: Prefill/);
+});
+
+test('reasoning_effort off/none/min/minimal suppress includeThoughts while other efforts preserve it', async () => {
+    for (const effort of ['off', 'OFF', 'none', 'None', 'min', 'MIN', 'minimal', 'Minimal']) {
+        const body = await buildNativeGeminiBody({ ...fixture, reasoning_effort: effort, include_reasoning: true }, runtime);
+        assert.deepEqual(body.generationConfig.thinkingConfig, { includeThoughts: false, thinkingLevel: 'LOW' });
+    }
+    const preserved = [
+        ['auto', undefined],
+        ['low', 'LOW'],
+        ['medium', 'MEDIUM'],
+        ['high', 'HIGH'],
+        ['max', 'HIGH'],
+    ];
+    for (const [effort, expectedLevel] of preserved) {
+        const enabled = await buildNativeGeminiBody({ ...fixture, reasoning_effort: effort, include_reasoning: true }, runtime);
+        const disabled = await buildNativeGeminiBody({ ...fixture, reasoning_effort: effort, include_reasoning: false }, runtime);
+        const expectedEnabled = expectedLevel ? { includeThoughts: true, thinkingLevel: expectedLevel } : { includeThoughts: true };
+        const expectedDisabled = expectedLevel ? { includeThoughts: false, thinkingLevel: expectedLevel } : { includeThoughts: false };
+        assert.deepEqual(enabled.generationConfig.thinkingConfig, expectedEnabled);
+        assert.deepEqual(disabled.generationConfig.thinkingConfig, expectedDisabled);
+    }
 });

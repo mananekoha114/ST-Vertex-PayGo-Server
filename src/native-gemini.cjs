@@ -146,9 +146,17 @@ async function buildNativeGeminiBody(input, runtime) {
         if (offset < part.text.length) result.push({ text: part.text.slice(offset) });
         return result;
     });
-    if (input.continue_prefill || prompt.contents.at(-1)?.role === 'model') prompt.contents.push({ role: 'user', parts: [{ text: 'Continue the previous assistant response from where it stopped, without repeating previous content.' }] });
-    const thinkingConfig = { includeThoughts: Boolean(input.include_reasoning) };
-    const level = { off: 'LOW', none: 'LOW', min: 'LOW', minimal: 'LOW', low: 'LOW', medium: 'MEDIUM', high: 'HIGH', max: maxThinkingLevel(input.model) }[String(input.reasoning_effort).toLowerCase()];
+    if (prompt.contents.at(-1)?.role === 'model') {
+        if (input.type === 'continue' || Boolean(input.continue_prefill)) {
+            prompt.contents.push({ role: 'user', parts: [{ text: 'Continue the previous assistant response from where it stopped, without repeating previous content.' }] });
+        } else {
+            throw new PluginError(400, 'GEMINI4_PREFILL_UNSUPPORTED', 'Gemini 4 does not support assistant prefill (ending the prompt with an assistant/model message). Disable the trailing prefill entry in your preset, change its role to User/System, or set Prompt Post-Processing to Single user message.');
+        }
+    }
+    const effort = String(input.reasoning_effort ?? '').toLowerCase();
+    const suppressNativeThoughts = ['off', 'none', 'min', 'minimal'].includes(effort);
+    const thinkingConfig = { includeThoughts: Boolean(input.include_reasoning) && !suppressNativeThoughts };
+    const level = { off: 'LOW', none: 'LOW', min: 'LOW', minimal: 'LOW', low: 'LOW', medium: 'MEDIUM', high: 'HIGH', max: maxThinkingLevel(input.model) }[effort];
     if (level) thinkingConfig.thinkingLevel = level;
     // Lorebook entries, macros and message edits change earlier context between turns.
     if (dropsMismatchedSignatures(input.model, input.chat_completion_source)) thinkingConfig.prefixMismatchBehavior = 'DROP';
