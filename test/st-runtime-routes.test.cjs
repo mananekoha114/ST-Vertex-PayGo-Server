@@ -20,6 +20,8 @@ test('ST runtime loader accepts SillyTavern 1.16+ and compatible Luker hosts', a
         { name: 'sillytavern', version: '1.18.0' },
         { name: 'sillytavern', version: '2.0.0-beta.1' },
         { name: 'luker', version: '2.7.0' },
+        { name: '@funnycups/luker', version: '2.7.0' },
+        { name: '@funnycups/luker', version: '2.10.0' },
     ];
 
     for (const host of supportedHosts) {
@@ -42,6 +44,7 @@ test('ST runtime loader rejects old, unknown, malformed, or incomplete hosts', a
         { name: 'sillytavern', version: '1.15.9' },
         { name: 'sillytavern', version: 'not-a-version' },
         { name: 'luker', version: 'not-a-version' },
+        { name: '@funnycups/luker', version: 'not-a-version' },
         { name: 'another-host', version: '2.7.0' },
     ];
 
@@ -60,16 +63,21 @@ test('ST runtime loader rejects old, unknown, malformed, or incomplete hosts', a
     }), { code: 'INCOMPATIBLE_SILLYTAVERN' });
 });
 
-test('honors explicit AI Studio secrets for both supported host names', async () => {
+test('honors explicit AI Studio secrets for all supported host names', async () => {
     const calls = [];
     const helper = async request => {
         calls.push(request);
         return { url: 'https://generativelanguage.googleapis.com/v1beta/models/generateContent', headers: { 'x-goog-api-key': 'default' } };
     };
-    for (const name of ['sillytavern', 'luker']) {
+    const hosts = [
+        { name: 'sillytavern', version: '1.18.0' },
+        { name: 'luker', version: '2.7.0' },
+        { name: '@funnycups/luker', version: '2.10.0' },
+    ];
+    for (const host of hosts) {
         const runtime = await loadStRuntime({
             rootDir: 'C:\\fake-host',
-            readFile: async () => JSON.stringify({ name, version: name === 'luker' ? '2.7.0' : '1.18.0' }),
+            readFile: async () => JSON.stringify(host),
             importModule: async specifier => specifier.endsWith('/secrets.js')
                 ? {
                     SECRET_KEYS: { MAKERSUITE: 'makersuite' },
@@ -80,7 +88,7 @@ test('honors explicit AI Studio secrets for both supported host names', async ()
         const config = await runtime.getGoogleApiConfig({ body: { api: 'makersuite', secret_id: 'selected' }, user: { directories: {} } }, 'gemini', 'generateContent');
         assert.equal(config.headers['x-goog-api-key'], 'selected-key');
     }
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, hosts.length);
 });
 
 test('fails closed when explicit secrets are missing or host Vertex helpers are unavailable', async () => {
@@ -245,22 +253,30 @@ test('health advertises the bridge only when its management routes are installed
     assert.equal(response.body.capabilities.openaiBridgePersistence, true);
 });
 test('Luker follows its authoritative settings repository using only the trusted owner handle', async () => {
-    for (const method of ['get', 'load']) {
-        const owners = []; const saved = { main_api: 'openai' }; let broken = false;
-        const runtime = await loadStRuntime({ rootDir: 'C:\\fake-luker', readFile: async () => JSON.stringify({ name: 'luker', version: '2.7.0' }), fileExists: () => true,
-            importModule: async specifier => specifier.endsWith('/storage/index.js') ? { getSettingsRepo: () => ({ [method]: async handle => { owners.push(handle); if (broken) throw new Error('Database secret'); return saved; } }) }
-                : specifier.endsWith('/secrets.js') ? { SECRET_KEYS: { MAKERSUITE: 'key' }, readSecret: () => '' } : { getGoogleApiConfig: async () => ({}) },
-        });
-        assert.equal(await runtime.readSavedSettings('alice'), saved); assert.deepEqual(owners, ['alice']);
-        await assert.rejects(runtime.readSavedSettings(undefined), { code: 'BRIDGE_FOLLOW_SETTINGS_UNAVAILABLE' }); assert.deepEqual(owners, ['alice']);
-        broken = true;
-        await assert.rejects(runtime.readSavedSettings('alice'), cause => cause.code === 'BRIDGE_FOLLOW_SETTINGS_UNAVAILABLE' && !cause.message.includes('Database secret'));
+    for (const host of [{ name: 'luker', version: '2.7.0' }, { name: '@funnycups/luker', version: '2.10.0' }]) {
+        for (const method of ['get', 'load']) {
+            const owners = []; const saved = { main_api: 'openai' }; let broken = false;
+            const runtime = await loadStRuntime({ rootDir: 'C:\\fake-luker', readFile: async () => JSON.stringify(host), fileExists: () => true,
+                importModule: async specifier => specifier.endsWith('/storage/index.js') ? { getSettingsRepo: () => ({ [method]: async handle => { owners.push(handle); if (broken) throw new Error('Database secret'); return saved; } }) }
+                    : specifier.endsWith('/secrets.js') ? { SECRET_KEYS: { MAKERSUITE: 'key' }, readSecret: () => '' } : { getGoogleApiConfig: async () => ({}) },
+            });
+            assert.equal(await runtime.readSavedSettings('alice'), saved); assert.deepEqual(owners, ['alice']);
+            await assert.rejects(runtime.readSavedSettings(undefined), { code: 'BRIDGE_FOLLOW_SETTINGS_UNAVAILABLE' }); assert.deepEqual(owners, ['alice']);
+            broken = true;
+            await assert.rejects(runtime.readSavedSettings('alice'), cause => cause.code === 'BRIDGE_FOLLOW_SETTINGS_UNAVAILABLE' && !cause.message.includes('Database secret'));
+        }
     }
 });
 test('only absent Luker storage or SillyTavern uses file follow; existing broken storage stays authoritative', async () => {
-    for (const [name, exists, broken] of [['luker', false, false], ['sillytavern', true, false], ['luker', true, true]]) {
+    for (const [name, version, exists, broken] of [
+        ['luker', '2.7.0', false, false],
+        ['@funnycups/luker', '2.10.0', false, false],
+        ['sillytavern', '1.18.0', true, false],
+        ['luker', '2.7.0', true, true],
+        ['@funnycups/luker', '2.10.0', true, true],
+    ]) {
         let storageImports = 0;
-        const runtime = await loadStRuntime({ readFile: async () => JSON.stringify({ name, version: name === 'luker' ? '2.7.0' : '1.18.0' }), fileExists: () => exists,
+        const runtime = await loadStRuntime({ readFile: async () => JSON.stringify({ name, version }), fileExists: () => exists,
             importModule: async specifier => {
                 if (specifier.endsWith('/storage/index.js')) { storageImports++; throw new Error('Storage dependency unavailable'); }
                 return specifier.endsWith('/secrets.js') ? { SECRET_KEYS: { MAKERSUITE: 'key' }, readSecret: () => '' } : { getGoogleApiConfig: async () => ({}) };
@@ -273,11 +289,11 @@ test('only absent Luker storage or SillyTavern uses file follow; existing broken
 });
 
 test('bridge startup enumerates trusted enabled accounts and supports account-free hosts', async () => {
-    for (const name of ['sillytavern', 'luker']) {
+    for (const host of [{ name: 'sillytavern', version: '2.7.0' }, { name: 'luker', version: '2.7.0' }, { name: '@funnycups/luker', version: '2.10.0' }]) {
         for (const accountsEnabled of [true, false]) {
             const requested = []; let registryReads = 0;
             const runtime = await loadStRuntime({ rootDir: 'C:/fake-host',
-                readFile: async () => JSON.stringify({ name, version: '2.7.0' }), fileExists: () => false,
+                readFile: async () => JSON.stringify(host), fileExists: () => false,
                 importModule: async specifier => {
                     if (specifier.endsWith('/users.js')) return {
                         getAllEnabledUsers: async () => { registryReads++; return [{ handle: 'alice', enabled: true }, { handle: 'disabled', enabled: false }]; },

@@ -16,7 +16,12 @@ const { createVertexOAuthClient } = require('./vertex-oauth.cjs');
 const { isVertexMultiRegion, vertexApiHost } = require('./vertex-regions.cjs');
 
 const MINIMUM_SILLYTAVERN_VERSION = Object.freeze([1, 16, 0]);
+const LUKER_PACKAGE_NAMES = new Set(['luker', '@funnycups/luker']);
 const defaultImportModule = specifier => import(specifier);
+
+function isLukerHost(packageData) {
+    return Boolean(packageData && typeof packageData === 'object' && LUKER_PACKAGE_NAMES.has(packageData.name));
+}
 
 function parseVersionCore(version) {
     if (typeof version !== 'string') return null;
@@ -43,7 +48,7 @@ function isSupportedHost(packageData) {
     if (packageData.name === 'sillytavern') {
         return isAtLeastVersion(packageData.version, MINIMUM_SILLYTAVERN_VERSION);
     }
-    if (packageData.name === 'luker') {
+    if (isLukerHost(packageData)) {
         return parseVersionCore(packageData.version) !== null;
     }
     return false;
@@ -75,7 +80,7 @@ async function loadStRuntime({
     // the bridge to read an obsolete settings.json instead.
     let readSavedSettings;
     const storagePath = path.join(resolvedRoot, 'src', 'storage', 'index.js');
-    if (packageData.name === 'luker' && await fileExists(storagePath)) {
+    if (isLukerHost(packageData) && await fileExists(storagePath)) {
         let storage;
         try { storage = await importModule(pathToFileURL(storagePath).href); } catch { /* Report on follow, leaving independent features available. */ }
         readSavedSettings = async ownerHandle => {

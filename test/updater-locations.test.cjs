@@ -63,6 +63,18 @@ function linkDirectory(t, target, link) {
     return true;
 }
 
+function linkFile(t, target, link) {
+    try { fs.symlinkSync(target, link, 'file'); }
+    catch (error) {
+        if (['EACCES', 'EPERM', 'ENOTSUP'].includes(error.code)) {
+            t.skip('File symlink creation is unavailable: ' + error.code);
+            return false;
+        }
+        throw error;
+    }
+    return true;
+}
+
 test('resolved host paths ignore an inactive broken root config', t => {
     const root = makeHost({ config: '{{ invalid inactive YAML' });
     t.after(() => cleanup(root));
@@ -193,6 +205,140 @@ test('APK components outside the program use their configured data root as the s
     });
 });
 
+test('Luker Desktop / Global CLI decoupled workspaces use path.dirname(configPath) as the storage boundary', async t => {
+    const programRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paygo-luker-program-'));
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'paygo-luker-workspace-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'paygo-luker-outside-'));
+    t.after(() => { cleanup(programRoot); cleanup(workspace); cleanup(outside); });
+
+    writeJson(path.join(programRoot, 'package.json'), { name: '@funnycups/luker', version: '2.10.0' });
+    const configPath = path.join(workspace, 'config.yaml');
+    fs.writeFileSync(configPath, 'dataRoot: ./data\n');
+    const dataRoot = path.join(workspace, 'data');
+    const server = path.join(workspace, 'plugins', 'ST-Vertex-PayGo-Server');
+    const globalFrontend = path.join(workspace, 'extensions', 'third-party', 'ST-Vertex-PayGo');
+    const userFrontend = path.join(dataRoot, 'alice', 'extensions', 'ST-Vertex-PayGo');
+    writeJson(path.join(server, 'package.json'), { name: 'st-vertex-paygo-server' });
+    writeJson(path.join(globalFrontend, 'manifest.json'), { display_name: 'Vertex AI PayGo Tiers' });
+    writeJson(path.join(userFrontend, 'manifest.json'), { display_name: 'Vertex AI PayGo Tiers' });
+
+    const commandLine = {
+        configPath,
+        dataRoot,
+        serverPluginsPath: path.dirname(server),
+        globalExtensionsPath: path.dirname(globalFrontend),
+    };
+    const options = { commandLine, pluginDirectory: server };
+
+    const directories = resolveDirectories(programRoot, options);
+    assert.equal(directories.rootDir, programRoot);
+    assert.equal(directories.updateRoot, workspace);
+    assert.equal(directories.configPath, configPath);
+    assert.equal(directories.dataRootDirectory, dataRoot);
+    assert.equal(directories.pluginsDirectory, path.dirname(server));
+    assert.equal(directories.extensionsDirectory, path.dirname(globalFrontend));
+    assert.deepEqual(locateComponent('server', directories), [server]);
+    assert.deepEqual(locateComponent('frontend', directories), [userFrontend, globalFrontend].sort());
+    assert.doesNotThrow(() => assertSafeLayout(directories, [globalFrontend, server], path.join(workspace, BACKUP_ROOT)));
+
+    // Wrong pluginDirectory (not loaded from workspace pluginsDirectory)
+    assert.throws(
+        () => resolveDirectories(programRoot, { ...options, pluginDirectory: path.join(programRoot, 'plugins', 'ST-Vertex-PayGo-Server') }),
+        e => e.code === 'UPDATER_UNSAFE_PATH',
+    );
+
+    // Filesystem-root workspace
+    assert.throws(
+        () => resolveDirectories(programRoot, {
+            ...options,
+            commandLine: { ...commandLine, configPath: path.join(path.parse(workspace).root, 'config.yaml') },
+        }),
+        e => e.code === 'UPDATER_UNSAFE_PATH',
+    );
+
+    // dataRoot outside workspaceRoot
+    assert.throws(
+        () => resolveDirectories(programRoot, {
+            ...options,
+            commandLine: { ...commandLine, dataRoot: outside },
+        }),
+        e => e.code === 'UPDATER_UNSAFE_PATH',
+    );
+
+    // Mixed internal/external component paths (separate programRoot)
+    assert.throws(
+        () => resolveDirectories(programRoot, {
+            ...options,
+            commandLine: { ...commandLine, globalExtensionsPath: path.join(programRoot, 'public', 'scripts', 'extensions', 'third-party') },
+        }),
+        e => e.code === 'UPDATER_UNSAFE_PATH',
+    );
+    const internalServer = path.join(programRoot, 'plugins', 'ST-Vertex-PayGo-Server');
+    writeJson(path.join(internalServer, 'package.json'), { name: 'st-vertex-paygo-server' });
+    assert.throws(
+        () => resolveDirectories(programRoot, {
+            commandLine: { ...commandLine, serverPluginsPath: path.dirname(internalServer) },
+            pluginDirectory: internalServer,
+        }),
+        e => e.code === 'UPDATER_UNSAFE_PATH',
+    );
+
+    // Mixed internal/external component paths when rootDir is nested inside workspaceRoot
+    const nestedProgram = path.join(workspace, 'app');
+    const nestedServer = path.join(nestedProgram, 'plugins', 'ST-Vertex-PayGo-Server');
+    writeJson(path.join(nestedServer, 'package.json'), { name: 'st-vertex-paygo-server' });
+    assert.throws(
+        () => resolveDirectories(nestedProgram, {
+            commandLine: { ...commandLine, serverPluginsPath: path.dirname(nestedServer) },
+            pluginDirectory: nestedServer,
+        }),
+        e => e.code === 'UPDATER_UNSAFE_PATH',
+    );
+    assert.throws(
+        () => resolveDirectories(nestedProgram, {
+            commandLine: { ...commandLine, globalExtensionsPath: path.join(nestedProgram, 'public', 'scripts', 'extensions', 'third-party') },
+            pluginDirectory: server,
+        }),
+        e => e.code === 'UPDATER_UNSAFE_PATH',
+    );
+
+    await t.test('symlinked workspaceRoot is refused', t => {
+        const linkedWorkspace = path.join(outside, 'linked-workspace');
+        if (!linkDirectory(t, workspace, linkedWorkspace)) return;
+        assert.throws(() => resolveDirectories(programRoot, {
+            commandLine: {
+                configPath: path.join(linkedWorkspace, 'config.yaml'),
+                dataRoot: path.join(linkedWorkspace, 'data'),
+                serverPluginsPath: path.join(linkedWorkspace, 'plugins'),
+                globalExtensionsPath: path.join(linkedWorkspace, 'extensions', 'third-party'),
+            },
+            pluginDirectory: path.join(linkedWorkspace, 'plugins', 'ST-Vertex-PayGo-Server'),
+        }), e => e.code === 'UPDATER_UNSAFE_PATH');
+    });
+
+    await t.test('symlinked config.yaml is refused', t => {
+        const outsideConfig = path.join(outside, 'real-config.yaml');
+        fs.writeFileSync(outsideConfig, 'dataRoot: ./data\n');
+        const linkedConfig = path.join(workspace, 'linked-config.yaml');
+        if (!linkFile(t, outsideConfig, linkedConfig)) return;
+        assert.throws(() => resolveDirectories(programRoot, {
+            ...options,
+            commandLine: { ...commandLine, configPath: linkedConfig },
+        }), e => e.code === 'UPDATER_UNSAFE_PATH');
+    });
+
+    await t.test('symlinked dataRoot inside workspaceRoot is refused', t => {
+        const outsideData = path.join(outside, 'real-data');
+        fs.mkdirSync(outsideData, { recursive: true });
+        const linkedData = path.join(workspace, 'linked-data');
+        if (!linkDirectory(t, outsideData, linkedData)) return;
+        assert.throws(() => resolveDirectories(programRoot, {
+            ...options,
+            commandLine: { ...commandLine, dataRoot: linkedData },
+        }), e => e.code === 'UPDATER_UNSAFE_PATH');
+    });
+});
+
 test('component discovery refuses a matching installation reached through a symlink', t => {
     const root = makeHost();
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'paygo-outside-'));
@@ -220,6 +366,9 @@ test('replacement layouts preserve data, active configuration and recovery direc
     assert.doesNotThrow(() => assertSafeLayout({ ...directories, dataRootDirectory: root }, [frontend, server], backup));
     for (const dataRootDirectory of [server, path.join(server, 'node_modules', 'data')]) {
         assert.throws(() => assertSafeLayout({ ...directories, dataRootDirectory }, [frontend, server], backup), error => error.code === 'UPDATER_UNSAFE_PATH');
+    }
+    for (const rootDir of [server, path.join(server, 'app'), frontend]) {
+        assert.throws(() => assertSafeLayout({ ...directories, rootDir }, [frontend, server], backup), error => error.code === 'UPDATER_UNSAFE_PATH');
     }
     assert.throws(() => assertSafeLayout({ ...directories, configPath: path.join(frontend, 'active.yaml') }, [frontend, server], backup), error => error.code === 'UPDATER_UNSAFE_PATH');
     assert.throws(() => assertSafeLayout(directories, [frontend, path.join(frontend, 'server')], backup), error => error.code === 'UPDATER_UNSAFE_PATH');

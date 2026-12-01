@@ -48,6 +48,15 @@ function isDirectory(target) {
     }
 }
 
+function isSymbolicLink(target) {
+    try {
+        return fs.lstatSync(target).isSymbolicLink();
+    } catch (error) {
+        if (error?.code === 'ENOENT') return false;
+        throw error;
+    }
+}
+
 function inside(root, target) {
     const relative = path.relative(root, target);
     return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
@@ -107,24 +116,44 @@ function resolveDirectories(rootDir, { commandLine = globalThis.COMMAND_LINE_ARG
     const pluginsDirectory = path.resolve(rootDir, pluginsPath);
     const extensionsDirectory = path.resolve(rootDir, extensionsPath);
     const dataRootDirectory = path.resolve(rootDir, dataRoot);
+    const resolvedConfigPath = path.resolve(rootDir, configPath);
     let updateRoot = rootDir;
     if (!inside(rootDir, pluginsDirectory) || !inside(rootDir, extensionsDirectory)) {
-        // APKs keep writable plugins in data storage outside the extracted
-        // program. Only that configured root is eligible, and the running
-        // plugin must actually have been loaded from its plugin directory.
-        // Never infer a common ancestor or permit arbitrary external paths.
+        // Writable plugins outside the program live either inside `dataRoot`
+        // (Android APKs) or in a Luker Desktop / global CLI workspace whose
+        // `config.yaml`, `data`, `plugins` and `extensions` share one root.
+        // Never infer an arbitrary common ancestor or mix internal/external roots.
         const loadedPlugin = path.resolve(pluginDirectory);
-        if (dataRootDirectory === path.parse(dataRootDirectory).root
-            || !isDirectory(dataRootDirectory) || fs.lstatSync(dataRootDirectory).isSymbolicLink()
-            || !inside(dataRootDirectory, pluginsDirectory) || !inside(dataRootDirectory, extensionsDirectory)
+        const bothExternal = !inside(rootDir, pluginsDirectory) && !inside(rootDir, extensionsDirectory);
+        const workspaceRoot = path.dirname(resolvedConfigPath);
+        const apkRoot = bothExternal
+            && inside(dataRootDirectory, pluginsDirectory)
+            && inside(dataRootDirectory, extensionsDirectory)
+            ? dataRootDirectory
+            : null;
+        const decoupledRoot = !apkRoot
+            && bothExternal
+            && inside(workspaceRoot, dataRootDirectory)
+            && inside(workspaceRoot, pluginsDirectory)
+            && inside(workspaceRoot, extensionsDirectory)
+            ? workspaceRoot
+            : null;
+        const externalRoot = apkRoot ?? decoupledRoot;
+        if (!externalRoot
+            || externalRoot === path.parse(externalRoot).root
+            || !isDirectory(externalRoot) || fs.lstatSync(externalRoot).isSymbolicLink()
+            || (externalRoot === workspaceRoot && isSymbolicLink(resolvedConfigPath))
             || path.dirname(loadedPlugin) !== pluginsDirectory) {
-            throw new PluginError(500, 'UPDATER_UNSAFE_PATH', 'External plugin directories must share the configured data root and contain the running server plugin.');
+            throw new PluginError(500, 'UPDATER_UNSAFE_PATH', 'External plugin directories must share the configured data root or workspace root and contain the running server plugin.');
         }
-        resolveWithinHost(dataRootDirectory, loadedPlugin);
+        if (externalRoot === workspaceRoot && dataRootDirectory !== workspaceRoot) {
+            resolveWithinHost(workspaceRoot, dataRootDirectory);
+        }
+        resolveWithinHost(externalRoot, loadedPlugin);
         if (!serverIdentity(loadedPlugin)) {
             throw new PluginError(500, 'UPDATER_UNSAFE_PATH', 'The configured storage does not contain the running PayGo server plugin.');
         }
-        updateRoot = dataRootDirectory;
+        updateRoot = externalRoot;
     }
     return Object.freeze({
         rootDir,
@@ -132,16 +161,16 @@ function resolveDirectories(rootDir, { commandLine = globalThis.COMMAND_LINE_ARG
         pluginsDirectory: resolveWithinHost(updateRoot, pluginsDirectory),
         extensionsDirectory: resolveWithinHost(updateRoot, extensionsDirectory),
         dataRootDirectory,
-        configPath: path.resolve(rootDir, configPath),
+        configPath: resolvedConfigPath,
     });
 }
 
-// Moving a component must not move host data, configuration or recovery files.
+// Moving a component must not move host program files, data, configuration or recovery files.
 // A component inside dataRoot is normal for APKs and per-user extensions;
-// only the opposite containment would move the host's active data away.
+// only the opposite containment would move the host's active files away.
 function assertSafeLayout(directories, targets, backupDirectory) {
     const backupRoot = resolveWithinHost(directories.updateRoot, backupDirectory);
-    const protectedPaths = [directories.dataRootDirectory, directories.configPath];
+    const protectedPaths = [directories.rootDir, directories.dataRootDirectory, directories.configPath];
     for (const target of [...protectedPaths]) {
         if (fs.existsSync(target)) protectedPaths.push(fs.realpathSync(target));
     }
@@ -149,7 +178,7 @@ function assertSafeLayout(directories, targets, backupDirectory) {
         if (protectedPaths.some(protectedPath => inside(target, protectedPath))
             || inside(target, backupRoot) || inside(backupRoot, target)
             || targets.some((other, otherIndex) => otherIndex !== index && inside(target, other))) {
-            throw new PluginError(409, 'UPDATER_UNSAFE_PATH', 'Component directories must not contain host data, active configuration or recovery files, or overlap one another.');
+            throw new PluginError(409, 'UPDATER_UNSAFE_PATH', 'Component directories must not contain the host root, host data, active configuration or recovery files, or overlap one another.');
         }
     }
 }
