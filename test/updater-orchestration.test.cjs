@@ -209,6 +209,79 @@ test('APK updates stage, lock, back up and replace inside external data storage'
     assert.deepEqual(fs.readdirSync(host.root).filter(n => n.startsWith('.paygo-install')), []);
 });
 
+test('decoupled @funnycups/luker workspace checks, stages, backs up and updates without touching programRoot', async t => {
+    const programRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paygo-luker-program-'));
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paygo-luker-workspace-'));
+    t.after(() => {
+        fs.rmSync(programRoot, { recursive: true, force: true });
+        fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    });
+
+    const programPkg = { name: '@funnycups/luker', version: '2.10.0' };
+    writeJson(path.join(programRoot, 'package.json'), programPkg);
+    writeText(path.join(workspaceRoot, 'config.yaml'), 'dataRoot: ./data\n');
+    const dataRoot = path.join(workspaceRoot, 'data');
+    fs.mkdirSync(dataRoot, { recursive: true });
+
+    const frontend = path.join(workspaceRoot, 'extensions', 'third-party', 'ST-Vertex-PayGo');
+    writeJson(path.join(frontend, 'manifest.json'), { display_name: 'Vertex AI PayGo Tiers', js: 'index.js', css: 'style.css' });
+    writeText(path.join(frontend, 'index.js'), 'old frontend\n');
+    writeText(path.join(frontend, 'style.css'), 'old styles\n');
+
+    const server = path.join(workspaceRoot, 'plugins', 'ST-Vertex-PayGo-Server');
+    writeJson(path.join(server, 'package.json'), { name: 'st-vertex-paygo-server', main: 'index.cjs' });
+    writeText(path.join(server, 'index.cjs'), 'old server\n');
+
+    const programBefore = fs.readdirSync(programRoot).sort();
+    let sawWorkspaceLock = false;
+    const host = { root: programRoot, frontend, server };
+    const updater = makeUpdater(host, {}, {
+        async listRemoteTags(url) {
+            if (fs.existsSync(path.join(workspaceRoot, '.paygo-install.lock'))) {
+                sawWorkspaceLock = true;
+            }
+            assert.equal(fs.existsSync(path.join(programRoot, '.paygo-install.lock')), false);
+            return [{ name: 'v0.5.0', commit: url === FRONTEND_REMOTE ? FRONTEND_TIP : SERVER_TIP }];
+        },
+    }, {
+        commandLine: {
+            configPath: path.join(workspaceRoot, 'config.yaml'),
+            dataRoot,
+            serverPluginsPath: path.dirname(server),
+            globalExtensionsPath: path.dirname(frontend),
+        },
+        pluginDirectory: server,
+    });
+
+    const report = await updater.check();
+    assert.equal(report.status, 'update-available');
+    assert.deepEqual(report.components.map(c => c.name), ['frontend', 'server']);
+    assert.deepEqual(report.components.map(c => c.status), ['update', 'update']);
+    assert.equal(fs.readFileSync(path.join(frontend, 'index.js'), 'utf8'), 'old frontend\n');
+    assert.equal(fs.readFileSync(path.join(server, 'index.cjs'), 'utf8'), 'old server\n');
+    assert.deepEqual(fs.readdirSync(programRoot).sort(), programBefore);
+
+    const result = await updater.start();
+    assert.equal(result.status, 'updated', result.message);
+    assert.equal(result.restartRequired, true);
+    assert.equal(sawWorkspaceLock, true);
+    assert.equal(fs.readFileSync(path.join(frontend, 'index.js'), 'utf8'), 'new frontend\n');
+    assert.equal(fs.readFileSync(path.join(frontend, 'style.css'), 'utf8'), 'new styles\n');
+    assert.equal(fs.readFileSync(path.join(server, 'index.cjs'), 'utf8'), 'new server\n');
+
+    assert.equal(path.dirname(result.backup), path.join(workspaceRoot, '.paygo-install-backups'));
+    const restore = JSON.parse(fs.readFileSync(path.join(result.backup, 'restore.json'), 'utf8'));
+    assert.equal(restore.host, workspaceRoot);
+    assert.deepEqual(restore.components.map(c => c.name), ['frontend', 'server']);
+    assert.ok(restore.components.every(c => c.staged.startsWith(path.join(workspaceRoot, '.paygo-install-stage-'))));
+    assert.equal(fs.readFileSync(path.join(result.backup, 'frontend', 'index.js'), 'utf8'), 'old frontend\n');
+    assert.equal(fs.readFileSync(path.join(result.backup, 'server', 'index.cjs'), 'utf8'), 'old server\n');
+
+    assert.deepEqual(fs.readdirSync(workspaceRoot).filter(n => n.startsWith('.paygo-install')), ['.paygo-install-backups']);
+    assert.deepEqual(fs.readdirSync(programRoot).sort(), programBefore);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(programRoot, 'package.json'), 'utf8')), programPkg);
+});
+
 test('a job keeps one host directory snapshot throughout preparation and activation', async t => {
     const host = makeHost();
     t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));

@@ -118,19 +118,25 @@ directories. The panel does not reread a separate root `config.yaml`; changing
 that file without restarting does not change the running host's paths.
 
 Directory hosts keep the CLI's lock, staging and backups in the program root.
-Luker APKs can keep both plugin directories outside the extracted program, under
-the configured `dataRoot`. That data root becomes the update storage boundary
-only when both directories are inside it and the running server plugin was
-loaded from its configured plugin directory. A filesystem root, mixed external
-roots and symlink paths are refused. Each operation resolves this layout once;
-staging and `.paygo-install-backups` then stay in the same storage as the APK's
-installed components. Recovery uses the targets recorded in `restore.json`.
+Hosts that store writable plugins outside the program directory use one of two
+host-published external storage boundaries: Luker APKs keep both plugin
+directories inside the configured `dataRoot`, while decoupled Luker Desktop and
+global CLI workspaces keep `config.yaml`, `dataRoot`, plugins and extensions
+under one workspace root (`path.dirname(configPath)`). An external boundary is
+accepted only when both component directories are outside the program root and
+inside that single boundary, the boundary is not a filesystem root or symlink,
+`config.yaml` and `dataRoot` inside a workspace root do not cross symlinks, and
+the running server plugin was loaded from its configured plugin directory. Mixed
+internal/external roots and symlink paths are refused. Each operation resolves
+this layout once; the lock, staging and `.paygo-install-backups` then stay in
+that storage boundary alongside the installed components, matching
+`scripts/install.mjs`. Recovery uses the targets recorded in `restore.json`.
 
 Before downloading, both component locations are checked together. A component
-must not contain the configured data root, its real path or the active config
-file. Components must not overlap each other or the code-backup directory.
-Components inside a data root, as used by APKs and per-user extensions, are valid.
-The layout is checked again before replacement.
+must not contain the host program root, the configured data root, their real
+paths or the active config file. Components must not overlap each other or the
+code-backup directory. Components inside a data root, as used by APKs and
+per-user extensions, are valid. The layout is checked again before replacement.
 
 1. Take the installer's lock, check each component and clone the target revisions into a staging
    directory, still without touching an installation.
