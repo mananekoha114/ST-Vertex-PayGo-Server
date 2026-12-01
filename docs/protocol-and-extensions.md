@@ -28,7 +28,7 @@ Breaking wire changes increment `protocolVersion`. Additive optional request fie
 
 ### 2.1 `GET /api/plugins/vertex-paygo/health`
 
-Returns server readiness, `protocolVersion: 3`, `transport: "loopback-http"`, and feature capability flags (including `capabilities.vertexMultiRegions: ["us", "eu"]`, `capabilities.nativeGemini4`, `capabilities.updater`, `capabilities.dataBackups`, and OpenAI bridge flags).
+Returns server readiness, `protocolVersion: 3`, `transport: "loopback-http"`, and feature capability flags (including `capabilities.usage`, `capabilities.credentialUsage`, `capabilities.vertexMultiRegions: ["us", "eu"]`, `capabilities.nativeGemini4`, `capabilities.updater`, `capabilities.dataBackups`, and OpenAI bridge flags).
 
 ### 2.2 `POST /api/plugins/vertex-paygo/prepare`
 
@@ -44,7 +44,8 @@ Issues a single-use, 5-minute loopback proxy ticket bound to the authenticated h
 - Optional upstream routing overrides:
   - `reverse_proxy` (+ `proxy_password`): Standard SillyTavern reverse-proxy mode. Credentials come from `proxy_password` (or host proxy behavior) rather than Google official secrets.
   - `base_url` (**optional, `makersuite` only when `reverse_proxy` is absent**): Supports custom AI Studio base URLs (such as Luker's `base_url` field) while **still requiring and reading the user's saved MakerSuite API key** (`SECRET_KEYS.MAKERSUITE` / `secret_id`). Validated with the same `http:` / `https:` origin-and-prefix rules as `reverse_proxy` (credentials, query string, and hash are rejected). When `reverse_proxy` or `base_url` is set, custom proxy model names matching `gemini-*` are accepted.
-- Optional usage ledger metadata: `usageChatId`, `usagePrice` (immutable price snapshot in USD per 1M tokens, or `null`).
+- Optional usage ledger metadata: `usageChatId`, `usageOrigin` (`"chat" | "chat-background" | "background"`, defaults to `"chat"` when `usageChatId` is present or `"background"` otherwise), `usagePrice` (immutable price snapshot in USD per 1M tokens, or `null`).
+  - Usage records are always created when `usageStore` is available, even when `usageChatId` is omitted (`chatId: null`). Each record also stores non-sensitive credential metadata (`credentialId`, `credentialLabel`) resolved from the active/explicit host secret or normalized reverse-proxy URL (never raw secrets or `proxy_password`). OpenAI bridge chat completion requests are also recorded with `chatId: null` and `requestOrigin: "bridge"`.
 
 **Response fields**:
 
@@ -72,24 +73,35 @@ Issues a single-use, 5-minute loopback proxy ticket bound to the authenticated h
 
 ### 2.3 `GET /api/plugins/vertex-paygo/usage`
 
-Reads per-user usage records scoped strictly to the authenticated host user and `chatId`.
+Reads per-user usage records scoped strictly to the authenticated host user. Supports `scope=chat` (default when omitted), `scope=credential`, and `scope=catalog`, plus optional inclusive time range filtering via `from` and `to` (finite epoch-ms integer strings or valid ISO-8601 timestamps; malformed values or `from > to` return `400 INVALID_USAGE_RANGE`). Unknown scopes or invalid `credentialId` values return `400 INVALID_USAGE_QUERY`.
 
-Two mutually exclusive query modes are supported:
-
-1. **Paginated chat history**:
+1. **Paginated chat history** (`scope=chat`, default):
    ```text
-   GET /api/plugins/vertex-paygo/usage?chatId=<chatId>&limit=200&cursor=<opaque>
+   GET /api/plugins/vertex-paygo/usage?chatId=<chatId>&limit=200&cursor=<opaque>&from=<ts>&to=<ts>
    ```
-   Returns `{ ok: true, records, truncated, nextCursor? }`.
-2. **Direct batch lookup by `usageId`** (`O(k)` index lookup):
+   Returns `{ ok: true, records, truncated?, nextCursor? }` containing only records with non-null `record.chatId === chatId`.
+2. **Direct batch lookup by `usageId`** (`scope=chat` only, `O(k)` index lookup):
    ```text
    GET /api/plugins/vertex-paygo/usage?chatId=<chatId>&ids=<id1>,<id2>,...
    ```
    - Accepts comma-separated `ids` or repeated `ids` query parameters, deduplicated in first-seen order.
    - Maximum **50 IDs** per request; each ID must match `/^[A-Za-z0-9._:-]{1,128}$/u`. Empty, malformed, or oversized lists return `400 INVALID_USAGE_IDS`.
-   - Cannot be combined with `cursor` or `limit` (`400 INVALID_USAGE_PAGE`).
+   - Rejected when `scope !== "chat"` (`400 INVALID_USAGE_QUERY`) or combined with `cursor`, `limit`, `from`, or `to` (`400 INVALID_USAGE_PAGE`).
    - Recovers stale `pending` records from prior server runs before lookup and returns only records belonging to the authenticated user **and** matching `chatId` (`{ ok: true, records, truncated: false }`).
    - Frontend `readUsage(chatId, { ids, signal })` automatically chunks lists larger than 50 IDs and filters client-side if talking to an older backend that ignores `ids`.
+3. **Credential / cross-origin usage query** (`scope=credential`):
+   ```text
+   GET /api/plugins/vertex-paygo/usage?scope=credential&credentialId=<id>&from=<ts>&to=<ts>&limit=200&cursor=<opaque>
+   ```
+   - `credentialId` is optional (length `1..256`, no control characters). When omitted, returns all usage records for the user across chat, background, and OpenAI bridge origins.
+   - Passing `credentialId=__unassigned__` matches records whose `credentialId` is `null` or absent (e.g., pre-upgrade ledger records).
+   - Returns `{ ok: true, records, truncated?, nextCursor? }`.
+4. **Usage catalog** (`scope=catalog`):
+   ```text
+   GET /api/plugins/vertex-paygo/usage?scope=catalog&from=<ts>&to=<ts>
+   ```
+   - Returns `{ ok: true, conversations: [{ chatId, requestCount, lastCreatedAt }], credentials: [{ credentialId, credentialLabel, source, requestCount, lastCreatedAt }] }`.
+   - `conversations` excludes `chatId === null` records; `credentials` buckets records without a credential under `"__unassigned__"`. Both arrays are sorted by `lastCreatedAt` descending.
 
 ---
 

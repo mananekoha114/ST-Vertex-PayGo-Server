@@ -523,3 +523,291 @@ test('header-only oversized upload receives 413 and its socket closes', async ()
         assert.equal(calls.length, 0);
     } finally { bridge.close(); await transport.close(); }
 });
+
+test('bridge tracks usage in official mode (JSON, SSE, missing usage, >=400, abort) and skips /models without mutating forwarded body', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const { UsageStore } = require('../src/usage-store.cjs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vertex-bridge-usage-official-'));
+    const usageStore = new UsageStore();
+    const calls = [];
+    let responder;
+    const bridge = createOpenAIBridge({
+        usageStore,
+        stRuntime: {
+            resolveOpenAIConnection: (_request, connection) => ({
+                connection: { ...connection, secretId: 'ms-bridge' },
+                credentialMeta: { credentialId: 'secret:api_key_makersuite:ms-bridge', credentialLabel: 'Bridge Studio' },
+            }),
+            async getOpenAIConfig() {
+                return {
+                    target: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+                    headers: { Authorization: 'Bearer fake-google' },
+                    credentialMeta: { credentialId: 'secret:api_key_makersuite:ms-bridge', credentialLabel: 'Bridge Studio' },
+                };
+            },
+        },
+        upstreamRequest(target, options, callback) {
+            const req = new PassThrough();
+            const chunks = [];
+            req.on('data', chunk => chunks.push(chunk));
+            req.on('finish', () => {
+                if (options.method === 'GET') {
+                    const res = new PassThrough();
+                    res.statusCode = 200;
+                    res.headers = { 'content-type': 'application/json' };
+                    callback(res);
+                    res.end('{"object":"list","data":[{"id":"gemini-2.5-flash"}]}');
+                    return;
+                }
+                const rawBody = Buffer.concat(chunks).toString('utf8');
+                calls.push({ target: String(target), rawBody, body: JSON.parse(rawBody) });
+                responder(callback);
+            });
+            req.setTimeout = () => req;
+            return req;
+        },
+    });
+    const transport = createLoopbackTransport({ openaiBridge: bridge });
+    await transport.start();
+    bridge.setBaseUrl(transport.baseUrl);
+    try {
+        const enabled = managerResponse();
+        await bridge.update({ ...user(root), body: { enabled: true, connection: { source: 'makersuite', model: 'gemini-2.5-flash' } } }, enabled);
+        const headers = { Authorization: `Bearer ${enabled.body.apiKey}`, 'Content-Type': 'application/json' };
+
+        // 1. /models must not create usage records.
+        const modelsRes = await fetch(`${transport.baseUrl}/openai/v1/models`, { headers: { Authorization: headers.Authorization } });
+        assert.equal(modelsRes.status, 200);
+        await modelsRes.text();
+        assert.equal(usageStore.query(user(root).user, { scope: 'credential' }).records.length, 0);
+
+        // 2. Official non-streaming JSON with usage & reasoning tokens.
+        responder = callback => {
+            const res = new PassThrough();
+            res.statusCode = 200;
+            res.headers = { 'content-type': 'application/json' };
+            callback(res);
+            res.end(JSON.stringify({
+                id: 'cmpl-1',
+                choices: [{ message: { role: 'assistant', content: 'hi' } }],
+                usage: {
+                    prompt_tokens: 100,
+                    completion_tokens: 40,
+                    total_tokens: 140,
+                    prompt_tokens_details: { cached_tokens: 25 },
+                    completion_tokens_details: { reasoning_tokens: 10 },
+                },
+            }));
+        };
+        const r1 = await fetch(`${transport.baseUrl}/openai/v1/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ model: 'google/gemini-2.5-flash', messages: [{ role: 'user', content: 'hello' }] }),
+        });
+        assert.equal(r1.status, 200);
+        await r1.text();
+        // Forwarded body must NOT have stream_options injected.
+        assert.deepEqual(calls[0].body, { model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hello' }] });
+
+        // 3. Official SSE stream without usage -> incomplete + USAGE_METADATA_MISSING.
+        responder = callback => {
+            const res = new PassThrough();
+            res.statusCode = 200;
+            res.headers = { 'content-type': 'text/event-stream' };
+            callback(res);
+            res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n');
+        };
+        const r2 = await fetch(`${transport.baseUrl}/openai/v1/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ model: 'st-current', stream: true, messages: [{ role: 'user', content: 'stream' }] }),
+        });
+        assert.equal(r2.status, 200);
+        await r2.text();
+        assert.equal(calls[1].body.stream_options, undefined);
+
+        // 4. Official upstream >=400 -> failed + UPSTREAM_HTTP_429.
+        responder = callback => {
+            const res = new PassThrough();
+            res.statusCode = 429;
+            res.headers = { 'content-type': 'application/json' };
+            callback(res);
+            res.end('{"error":{"message":"quota"}}');
+        };
+        const r3 = await fetch(`${transport.baseUrl}/openai/v1/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ model: 'st-current', messages: [{ role: 'user', content: 'rate limit' }] }),
+        });
+        assert.equal(r3.status, 429);
+        await r3.text();
+
+        // 5. Official client abort mid-stream -> incomplete + CLIENT_ABORTED.
+        let heldRes;
+        responder = callback => {
+            heldRes = new PassThrough();
+            heldRes.statusCode = 200;
+            heldRes.headers = { 'content-type': 'text/event-stream' };
+            callback(heldRes);
+            heldRes.write('data: {"choices":[{"delta":{"content":"part"}}]}\n\n');
+        };
+        await new Promise((resolve, reject) => {
+            const req = http.request(`${transport.baseUrl}/openai/v1/chat/completions`, { method: 'POST', headers }, res => {
+                res.once('data', () => {
+                    req.destroy();
+                    resolve();
+                });
+            });
+            req.on('error', () => {});
+            req.end(JSON.stringify({ model: 'st-current', stream: true, messages: [{ role: 'user', content: 'abort me' }] }));
+            setTimeout(() => reject(new Error('abort test timed out')), 2000).unref();
+        });
+        await until(() => usageStore.query(user(root).user, { scope: 'credential' }).records.length === 4
+            && usageStore.query(user(root).user, { scope: 'credential' }).records[3].status !== 'pending');
+        heldRes?.destroy();
+
+        const records = usageStore.query(user(root).user, { scope: 'credential' }).records;
+        assert.equal(records.length, 4);
+
+        assert.equal(records[0].chatId, null);
+        assert.equal(records[0].requestOrigin, 'bridge');
+        assert.equal(records[0].model, 'gemini-2.5-flash');
+        assert.equal(records[0].source, 'makersuite');
+        assert.equal(records[0].tier, 'standard');
+        assert.equal(records[0].region, null);
+        assert.equal(records[0].stream, false);
+        assert.equal(records[0].price, null);
+        assert.equal(records[0].credentialId, 'secret:api_key_makersuite:ms-bridge');
+        assert.equal(records[0].credentialLabel, 'Bridge Studio');
+        assert.equal(records[0].status, 'complete');
+        assert.deepEqual(records[0].usage, {
+            promptTokenCount: 100,
+            cachedContentTokenCount: 25,
+            candidatesTokenCount: 30,
+            thoughtsTokenCount: 10,
+            totalTokenCount: 140,
+        });
+
+        assert.equal(records[1].status, 'incomplete');
+        assert.equal(records[1].errorCode, 'USAGE_METADATA_MISSING');
+        assert.equal(records[1].stream, true);
+
+        assert.equal(records[2].status, 'failed');
+        assert.equal(records[2].errorCode, 'UPSTREAM_HTTP_429');
+
+        assert.equal(records[3].status, 'incomplete');
+        assert.equal(records[3].errorCode, 'CLIENT_ABORTED');
+    } finally {
+        bridge.close();
+        await transport.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('bridge tracks Gemini usageMetadata in Vertex gateway mode (2xx streaming and >=400)', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const { UsageStore } = require('../src/usage-store.cjs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vertex-bridge-usage-gateway-'));
+    const usageStore = new UsageStore();
+    let responder;
+    const bridge = createOpenAIBridge({
+        usageStore,
+        stRuntime: {
+            resolveOpenAIConnection: (_request, connection) => ({
+                connection: { ...connection, secretId: 'vx-sa-1' },
+                credentialMeta: { credentialId: 'secret:vertexai_service_account_json:vx-sa-1', credentialLabel: 'Vertex Prod' },
+            }),
+            async getOpenAIConfig() {
+                return {
+                    target: 'https://aiplatform.googleapis.com/v1/projects/demo-project/locations/global/endpoints/openapi/chat/completions',
+                    headers: { Authorization: 'Bearer fake-vertex' },
+                    credentialMeta: { credentialId: 'secret:vertexai_service_account_json:vx-sa-1', credentialLabel: 'Vertex Prod' },
+                };
+            },
+        },
+        upstreamRequest(_target, _options, callback) {
+            const req = new PassThrough();
+            req.on('data', () => {});
+            req.on('finish', () => responder(callback));
+            req.setTimeout = () => req;
+            return req;
+        },
+    });
+    const transport = createLoopbackTransport({ openaiBridge: bridge });
+    await transport.start();
+    bridge.setBaseUrl(transport.baseUrl);
+    try {
+        const enabled = managerResponse();
+        await bridge.update({
+            ...user(root),
+            body: {
+                enabled: true,
+                mode: 'gemini',
+                tierSource: 'independent',
+                tier: 'priority',
+                connection: { source: 'vertexai', model: 'gemini-2.5-pro', authMode: 'full', region: 'global' },
+            },
+        }, enabled);
+        assert.equal(enabled.code, 200);
+        const headers = { Authorization: `Bearer ${enabled.body.apiKey}`, 'Content-Type': 'application/json' };
+
+        responder = callback => {
+            const res = new PassThrough();
+            res.statusCode = 200;
+            res.headers = { 'content-type': 'text/event-stream' };
+            callback(res);
+            res.end(
+                'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":10,"candidatesTokenCount":12,"thoughtsTokenCount":3}}\n\n',
+            );
+        };
+        const r1 = await fetch(`${transport.baseUrl}/openai/v1/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ model: 'google/gemini-2.5-pro', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(r1.status, 200);
+        await r1.text();
+
+        responder = callback => {
+            const res = new PassThrough();
+            res.statusCode = 503;
+            res.headers = { 'content-type': 'application/json' };
+            callback(res);
+            res.end('{"error":{"message":"overloaded"}}');
+        };
+        const r2 = await fetch(`${transport.baseUrl}/openai/v1/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ model: 'st-current', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(r2.status, 503);
+        await r2.text();
+
+        const records = usageStore.query(user(root).user, { scope: 'credential' }).records;
+        assert.equal(records.length, 2);
+        assert.equal(records[0].chatId, null);
+        assert.equal(records[0].requestOrigin, 'bridge');
+        assert.equal(records[0].model, 'gemini-2.5-pro');
+        assert.equal(records[0].source, 'vertexai');
+        assert.equal(records[0].tier, 'priority');
+        assert.equal(records[0].region, 'global');
+        assert.equal(records[0].credentialId, 'secret:vertexai_service_account_json:vx-sa-1');
+        assert.equal(records[0].credentialLabel, 'Vertex Prod');
+        assert.equal(records[0].status, 'complete');
+        assert.equal(records[0].usage.promptTokenCount, 50);
+        assert.equal(records[0].usage.cachedContentTokenCount, 10);
+        assert.equal(records[0].usage.candidatesTokenCount, 12);
+        assert.equal(records[0].usage.thoughtsTokenCount, 3);
+
+        assert.equal(records[1].status, 'failed');
+        assert.equal(records[1].errorCode, 'UPSTREAM_HTTP_503');
+    } finally {
+        bridge.close();
+        await transport.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

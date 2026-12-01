@@ -45,6 +45,7 @@ function registerRoutes(router, dependencies) {
                 logs: isAdmin,
                 clientLogging: isAdmin,
                 usage: true,
+                credentialUsage: true,
                 nativeGemini4: Boolean(dependencies.loopbackTransport),
                 vertexMultiRegions: [...VERTEX_MULTI_REGIONS],
                 dataBackups: Boolean(dependencies.dataBackups),
