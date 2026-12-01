@@ -56,7 +56,7 @@ async function init(router) {
             hostVersion: stRuntime.stVersion,
         });
         ticketStore = new TicketStore();
-        openaiBridge = createOpenAIBridge({ stRuntime, bridgeLogStore: new BridgeLogStore(), stateStore: new BridgeStateStore() });
+        openaiBridge = createOpenAIBridge({ stRuntime, bridgeLogStore: new BridgeLogStore(), stateStore: new BridgeStateStore(), usageStore });
         loopbackTransport = createLoopbackTransport({
             ticketStore,
             logStore,

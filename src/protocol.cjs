@@ -18,6 +18,11 @@ const PLUGIN_VERSION = '0.6.1';
 const COMPATIBLE_ST_RANGE = '>=1.16.0';
 const TIERS = Object.freeze(['standard', 'flex', 'priority']);
 const AUTH_MODES = Object.freeze(['express', 'full']);
+const USAGE_ORIGINS = Object.freeze(['chat', 'chat-background', 'background']);
+const USAGE_SCOPES = Object.freeze(['chat', 'credential', 'catalog']);
+const UNASSIGNED_CREDENTIAL_ID = '__unassigned__';
+
+const ISO_8601_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:[Zz]|([+-])(\d{2}):?(\d{2}))?)?$/u;
 
 function requireCanonicalString(value, field, pattern, maxLength = 128) {
     if (typeof value !== 'string' || value.length === 0 || value.length > maxLength || value.trim() !== value || !pattern.test(value)) {
@@ -28,6 +33,91 @@ function requireCanonicalString(value, field, pattern, maxLength = 128) {
 
 function validateChatId(value) {
     return requireCanonicalString(value, 'usage chat ID', /^[A-Za-z0-9][A-Za-z0-9._:-]*$/u, 128);
+}
+
+function validateUsageScope(value) {
+    if (value === undefined || value === null || value === '') return 'chat';
+    if (typeof value !== 'string' || !USAGE_SCOPES.includes(value)) {
+        throw new PluginError(400, 'INVALID_USAGE_QUERY', 'Invalid usage scope.');
+    }
+    return value;
+}
+
+function parseUsageTimestamp(value) {
+    if (value === undefined || value === null || value === '') return undefined;
+    if (typeof value !== 'string') {
+        throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+    }
+    const trimmed = value.trim();
+    if (!trimmed || trimmed !== value) {
+        throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+    }
+    if (/^\d+$/u.test(trimmed)) {
+        const numeric = Number(trimmed);
+        if (!Number.isSafeInteger(numeric) || numeric < 0) {
+            throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+        }
+        return numeric;
+    }
+    const match = ISO_8601_PATTERN.exec(trimmed);
+    if (!match) {
+        throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+    }
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month < 1 || month > 12) {
+        throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+    }
+    const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day < 1 || day > maxDay) {
+        throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+    }
+    if (match[4] !== undefined) {
+        const hour = Number(match[4]);
+        const minute = Number(match[5]);
+        const second = match[6] !== undefined ? Number(match[6]) : 0;
+        if (hour > 23 || minute > 59 || second > 59) {
+            throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+        }
+    }
+    if (match[8] !== undefined) {
+        const tzHour = Number(match[9]);
+        const tzMinute = Number(match[10]);
+        if (tzHour > 23 || tzMinute > 59) {
+            throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+        }
+    }
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) {
+        throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Invalid usage time range.');
+    }
+    return parsed;
+}
+
+function validateUsageRange(from, to) {
+    const fromMs = parseUsageTimestamp(from);
+    const toMs = parseUsageTimestamp(to);
+    if (fromMs !== undefined && toMs !== undefined && fromMs > toMs) {
+        throw new PluginError(400, 'INVALID_USAGE_RANGE', 'Usage range start must not be after end.');
+    }
+    return { fromMs, toMs };
+}
+
+function validateCredentialId(value) {
+    if (value === undefined || value === null || value === '') return undefined;
+    if (typeof value !== 'string' || value.length < 1 || value.length > 256 || value.trim() !== value || /[\x00-\x1f\x7f]/u.test(value)) {
+        throw new PluginError(400, 'INVALID_USAGE_QUERY', 'Invalid credential ID.');
+    }
+    return value;
+}
+
+function validateUsageOrigin(value) {
+    if (value === undefined || value === null || value === '') return undefined;
+    if (typeof value !== 'string' || !USAGE_ORIGINS.includes(value)) {
+        throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid usage origin.');
+    }
+    return value;
 }
 
 function validateUsageIds(rawIds, { maxIds = 50 } = {}) {
@@ -174,6 +264,7 @@ function validatePreparePayload(body) {
 
     const usageChatId = body.usageChatId === undefined || body.usageChatId === null || body.usageChatId === ''
         ? undefined : validateChatId(body.usageChatId);
+    const usageOrigin = validateUsageOrigin(body.usageOrigin);
     const usagePrice = validateUsagePrice(body.usagePrice);
 
     return Object.freeze({
@@ -190,6 +281,7 @@ function validatePreparePayload(body) {
         expressProjectId,
         secretId,
         usageChatId,
+        ...(usageOrigin ? { usageOrigin } : {}),
         usagePrice,
     });
 }
@@ -201,8 +293,15 @@ module.exports = {
     PLUGIN_VERSION,
     PROTOCOL_VERSION,
     TIERS,
+    UNASSIGNED_CREDENTIAL_ID,
+    USAGE_ORIGINS,
+    USAGE_SCOPES,
     validateChatId,
+    validateCredentialId,
     validatePreparePayload,
     validateUsageIds,
+    validateUsageOrigin,
     validateUsagePrice,
+    validateUsageRange,
+    validateUsageScope,
 };

@@ -226,13 +226,53 @@ test('prepare reserves per-user capacity before an async authentication lookup',
     }
 });
 
-test('prepare without usageChatId proxies without creating an unreachable usage record', async () => {
+test('prepare without usageChatId records background usage with credential metadata', async () => {
     const ticketStore = new TicketStore();
-    let createCalls = 0;
+    const created = [];
     try {
         const handler = createPrepareHandler({
             ticketStore,
-            usageStore: { create() { createCalls += 1; throw new Error('must not be called'); } },
+            usageStore: {
+                create(_user, details) {
+                    created.push(details);
+                    return { file: 'ledger.jsonl', id: 'bg-usage-1' };
+                },
+            },
+            loopbackTransport: { baseUrl: 'http://127.0.0.1:1' },
+            stRuntime: { async getGoogleApiConfig(_request, model, endpoint) {
+                return {
+                    url: `https://aiplatform.googleapis.com/v1/projects/demo/locations/global/publishers/google/models/${model}:${endpoint}`,
+                    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer private' },
+                    credentialMeta: { credentialId: 'secret:vertexai_service_account_json:sa-1', credentialLabel: 'Prod SA' },
+                };
+            } },
+        });
+        const response = makeResponse();
+        await handler({ body: makeBody(), user: { directories: { root: 'test-user' } } }, response);
+        assert.equal(response.statusCode, 200);
+        assert.equal(response.body.usageId, 'bg-usage-1');
+        assert.equal(created.length, 1);
+        assert.equal(created[0].chatId, null);
+        assert.equal(created[0].requestOrigin, 'background');
+        assert.equal(created[0].credentialId, 'secret:vertexai_service_account_json:sa-1');
+        assert.equal(created[0].credentialLabel, 'Prod SA');
+        const ticket = ticketStore.consume(response.body.ticket, response.body.proxySecret);
+        assert.deepEqual(ticket.usageReference, { file: 'ledger.jsonl', id: 'bg-usage-1' });
+    } finally { ticketStore.close(); }
+});
+
+test('prepare forwards usageOrigin and validates invalid usageOrigin values', async () => {
+    const ticketStore = new TicketStore();
+    const created = [];
+    try {
+        const handler = createPrepareHandler({
+            ticketStore,
+            usageStore: {
+                create(_user, details) {
+                    created.push(details);
+                    return { file: 'ledger.jsonl', id: `u-${created.length}` };
+                },
+            },
             loopbackTransport: { baseUrl: 'http://127.0.0.1:1' },
             stRuntime: { async getGoogleApiConfig(_request, model, endpoint) {
                 return {
@@ -241,13 +281,25 @@ test('prepare without usageChatId proxies without creating an unreachable usage 
                 };
             } },
         });
-        const response = makeResponse();
-        await handler({ body: makeBody(), user: { directories: { root: 'test-user' } } }, response);
-        assert.equal(response.statusCode, 200);
-        assert.equal(response.body.usageId, null);
-        assert.equal(createCalls, 0);
-        const ticket = ticketStore.consume(response.body.ticket, response.body.proxySecret);
-        assert.equal(ticket.usageReference, null);
+
+        const chatRes = makeResponse();
+        await handler({ body: makeBody({ usageChatId: 'chat-1' }), user: { directories: { root: 'test-user' } } }, chatRes);
+        assert.equal(chatRes.statusCode, 200);
+        assert.equal(created[0].chatId, 'chat-1');
+        assert.equal(created[0].requestOrigin, 'chat');
+        assert.equal(created[0].credentialId, null);
+        assert.equal(created[0].credentialLabel, null);
+
+        const bgChatRes = makeResponse();
+        await handler({ body: makeBody({ usageChatId: 'chat-1', usageOrigin: 'chat-background' }), user: { directories: { root: 'test-user' } } }, bgChatRes);
+        assert.equal(bgChatRes.statusCode, 200);
+        assert.equal(created[1].chatId, 'chat-1');
+        assert.equal(created[1].requestOrigin, 'chat-background');
+
+        const badOriginRes = makeResponse();
+        await handler({ body: makeBody({ usageOrigin: 'bridge' }), user: { directories: { root: 'test-user' } } }, badOriginRes);
+        assert.equal(badOriginRes.statusCode, 400);
+        assert.equal(badOriginRes.body.code, 'INVALID_PREPARE_REQUEST');
     } finally { ticketStore.close(); }
 });
 

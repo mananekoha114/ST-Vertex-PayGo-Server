@@ -129,20 +129,21 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
                 reservation = undefined;
                 return undefined;
             }
-            if (config.usageChatId) {
-                try {
-                    usageReference = usageStore?.create(request.user, {
-                        chatId: config.usageChatId,
-                        model: config.model,
-                        source: config.source,
-                        tier: config.tier,
-                        region: config.region ?? null,
-                        stream: config.stream,
-                        price: config.usagePrice,
-                    });
-                } catch (error) {
-                    logStore?.server('error', 'usage_ledger_create_failed', prepareLogContext(config, startedAt, describeError(error)), { priority: 'low' });
-                }
+            try {
+                usageReference = usageStore?.create(request.user, {
+                    chatId: config.usageChatId ?? null,
+                    model: config.model,
+                    source: config.source,
+                    tier: config.tier,
+                    region: config.region ?? null,
+                    stream: config.stream,
+                    price: config.usagePrice,
+                    credentialId: googleConfig.credentialMeta?.credentialId ?? null,
+                    credentialLabel: googleConfig.credentialMeta?.credentialLabel ?? null,
+                    requestOrigin: config.usageOrigin ?? (config.usageChatId ? 'chat' : 'background'),
+                });
+            } catch (error) {
+                logStore?.server('error', 'usage_ledger_create_failed', prepareLogContext(config, startedAt, describeError(error)), { priority: 'low' });
             }
             const issued = ticketStore.commit(reservation, {
                 targetUrl,

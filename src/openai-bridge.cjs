@@ -18,6 +18,7 @@ const { discoverModels, validatedTarget } = require('./openai-models.cjs');
 const { buildPayGoHeaders } = require('./header-policy.cjs');
 const { validateBridgePolicy, effectiveBridgeTier } = require('./bridge-tier.cjs');
 const { validateSavedState } = require('./bridge-state-store.cjs');
+const { OpenAIUsageCapture, UsageCapture } = require('./usage-capture.cjs');
 
 const MAX_BODY = 16 * 1024 * 1024;
 const FORBIDDEN = /^(?:reverse_proxy|custom_url|proxy_password|apiKey|chat_completion_source|secret_id|secretId|authorization|headers|url|base_url)$/iu;
@@ -77,7 +78,7 @@ function userId(request) {
     return createHash('sha256').update(root).digest('hex');
 }
 
-function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBodyBytes = MAX_BODY, timeoutMs, maxGlobal = 16, maxPerUser = 4, bridgeLogStore, stateStore } = {}) {
+function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBodyBytes = MAX_BODY, timeoutMs, maxGlobal = 16, maxPerUser = 4, bridgeLogStore, stateStore, usageStore } = {}) {
     const states = new Map();
     const keys = new Map();
     const active = new Set();
@@ -228,6 +229,16 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
         const ownerId = userId({ user: { directories: state.directories } });
         if (active.size >= maxGlobal || [...active].filter(item => item.ownerId === ownerId).length >= maxPerUser) { early(429, 'BRIDGE_BUSY', 'The bridge concurrency limit was reached.'); return true; }
         const operation = { state, ownerId, terminal: false, authPending: false, upstream: null, timer: null, rejectBody: null, cleanupBody: null };
+        let usageReference = null;
+        let usageCapture = null;
+        let usageFinalized = false;
+        const finalizeUsage = (status, errorCode, usage = undefined) => {
+            if (usageFinalized || !usageReference) return;
+            usageFinalized = true;
+            try {
+                usageStore?.update(usageReference, { status, errorCode, usage });
+            } catch { /* Usage tracking is observational. */ }
+        };
         active.add(operation);
         const done = () => {
             if (operation.terminal) return false;
@@ -249,6 +260,7 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
             }
         };
         const cancel = () => {
+            finalizeUsage('incomplete', 'CLIENT_ABORTED', usageCapture?.finish() || undefined);
             if (entry) { entry.interrupted = true; entry.error ||= 'BRIDGE_CANCELLED: The request was interrupted.'; }
             const rejectBody = operation.rejectBody;
             if (!done()) return;
@@ -257,6 +269,7 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
             response.destroy();
         };
         const fail = (status, code, message) => {
+            finalizeUsage('failed', code || 'BRIDGE_FAILED', usageCapture?.finish() || undefined);
             if (entry && !operation.terminal) { entry.status = status; entry.error = `${code}: ${message}`; }
             const rejectBody = operation.rejectBody;
             if (!done()) return;
@@ -351,24 +364,70 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
                 }
                 const body = Buffer.from(JSON.stringify(forwarded));
                 capture('forwardedBody', body);
+                if (usageStore) {
+                    try {
+                        usageReference = usageStore.create({ directories: state.directories }, {
+                            chatId: null,
+                            requestOrigin: 'bridge',
+                            model: payload.model.replace(/^google\//u, ''),
+                            source: state.connection.source,
+                            tier: state.connection.source === 'vertexai' ? tierPolicy.tier : 'standard',
+                            region: state.connection.source === 'vertexai' ? state.connection.region : null,
+                            stream: payload.stream === true,
+                            price: null,
+                            credentialId: config.credentialMeta?.credentialId ?? state.credentialMeta?.credentialId ?? null,
+                            credentialLabel: config.credentialMeta?.credentialLabel ?? state.credentialMeta?.credentialLabel ?? null,
+                        });
+                    } catch { /* Usage tracking is observational. */ }
+                }
                 const policyHeaders = state.connection.source === 'vertexai' ? buildPayGoHeaders({ source: 'vertexai', ...tierPolicy }) : {};
                 const upstream = upstreamRequest(target, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': body.length, 'Accept-Encoding': 'identity', Authorization: config.headers.Authorization, ...policyHeaders } }, upstreamResponse => {
-                    if (operation.terminal || response.writableEnded || response.destroyed) { upstreamResponse.destroy(); return; }
+                    if (operation.terminal || response.writableEnded || response.destroyed) {
+                        finalizeUsage('incomplete', 'CLIENT_ABORTED', usageCapture?.finish() || undefined);
+                        upstreamResponse.destroy();
+                        return;
+                    }
                     const status = upstreamResponse.statusCode || 502;
                     if (status === 401 && config.oauthCacheKey) stRuntime.invalidateOAuthToken?.(config.oauthCacheKey);
                     if (entry) { entry.status = status; if (status >= 400) entry.error = `GOOGLE_HTTP_ERROR: HTTP ${status}`; }
                     if (status >= 300 && status < 400) { upstreamResponse.destroy(); fail(502, 'GOOGLE_REDIRECT_REJECTED', 'Google returned a redirect.'); return; }
+                    const encoding = upstreamResponse.headers?.['content-encoding'];
+                    const compressed = Boolean(encoding && String(encoding).toLowerCase() !== 'identity');
                     if (gateway) {
-                        const tap = new Transform({ transform(chunk, _encoding, next) { capture('upstreamResponseBody', chunk); next(null, chunk); } });
-                        const broken = () => { tap.destroy(); if (operation.terminal) return; if (entry) entry.error = 'GOOGLE_UPSTREAM_FAILED: The Google response was interrupted.'; response.destroy(); };
+                        if (usageReference && !compressed && status >= 200 && status < 300) {
+                            usageCapture = new UsageCapture({ stream: payload.stream === true });
+                        }
+                        const tap = new Transform({
+                            transform(chunk, _encoding, next) {
+                                capture('upstreamResponseBody', chunk);
+                                if (usageCapture) {
+                                    try { usageCapture.write(chunk); } catch { /* Usage capture is observational. */ }
+                                }
+                                next(null, chunk);
+                            },
+                        });
+                        const broken = () => {
+                            tap.destroy();
+                            if (status >= 400) finalizeUsage('failed', `UPSTREAM_HTTP_${status}`, usageCapture?.finish() || undefined);
+                            else finalizeUsage('incomplete', 'UPSTREAM_RESPONSE_STREAM_FAILED', usageCapture?.finish() || undefined);
+                            if (operation.terminal) return;
+                            if (entry) entry.error = 'GOOGLE_UPSTREAM_FAILED: The Google response was interrupted.';
+                            response.destroy();
+                        };
                         upstreamResponse.once('error', broken); upstreamResponse.once('aborted', broken);
                         upstreamResponse.once('close', () => { if (!upstreamResponse.readableEnded) broken(); });
                         tap.once('close', () => upstreamResponse.destroy());
                         if (status < 200 || status >= 300) {
                             const captured = new BoundedBuffer(1024 * 1024);
-                            tap.on('data', chunk => { if (!captured.append(chunk)) { fail(status, 'GOOGLE_HTTP_ERROR', 'Google rejected the gateway request.'); } });
+                            tap.on('data', chunk => {
+                                if (!captured.append(chunk)) {
+                                    finalizeUsage('failed', `UPSTREAM_HTTP_${status}`);
+                                    fail(status, 'GOOGLE_HTTP_ERROR', 'Google rejected the gateway request.');
+                                }
+                            });
                             tap.once('end', () => {
                                 if (operation.terminal) return;
+                                finalizeUsage('failed', `UPSTREAM_HTTP_${status}`);
                                 let message = 'Google rejected the gateway request.';
                                 try { const parsed = JSON.parse(captured.toBuffer().toString('utf8')); if (typeof parsed?.error?.message === 'string') message = parsed.error.message.slice(0, 2048); } catch {}
                                 for (const secret of secrets) if (typeof secret === 'string' && secret) message = message.split(secret).join('[redacted]');
@@ -379,6 +438,12 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
                             const { createGeminiResponseTransform } = require('./gemini-openai.cjs');
                             const converted = createGeminiResponseTransform({ stream: payload.stream === true, model: payload.model, includeUsage: payload.stream_options?.include_usage === true });
                             converted.once('error', cause => { fail(cause.status || 502, cause.code || 'INVALID_GOOGLE_RESPONSE', 'Google returned an invalid gateway response.'); });
+                            converted.once('end', () => {
+                                const usage = usageCapture?.finish() || null;
+                                if (usageCapture?.limitExceeded) finalizeUsage('incomplete', 'USAGE_CAPTURE_LIMIT', usage);
+                                else if (usage) finalizeUsage('complete', undefined, usage);
+                                else finalizeUsage('incomplete', compressed ? 'USAGE_COMPRESSED_RESPONSE' : 'USAGE_METADATA_MISSING');
+                            });
                             converted.once('close', () => tap.destroy());
                             // Delay sending headers until the converter produces its
                             // first valid chunk, so pre-output failures remain JSON errors.
@@ -392,8 +457,37 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
                     const headers = { 'Cache-Control': 'no-store' };
                     for (const name of PASS_HEADERS) if (upstreamResponse.headers?.[name]) headers[name] = upstreamResponse.headers[name];
                     response.writeHead(status, headers);
-                    upstreamResponse.once('error', () => { if (entry) entry.error = 'GOOGLE_UPSTREAM_FAILED: The Google response was interrupted.'; response.destroy(); });
-                    upstreamResponse.pipe(response);
+                    if (usageReference && !compressed && status >= 200 && status < 300) {
+                        usageCapture = new OpenAIUsageCapture({ stream: payload.stream === true });
+                    }
+                    const usageTap = new Transform({
+                        transform(chunk, _encoding, next) {
+                            if (usageCapture) {
+                                try { usageCapture.write(chunk); } catch { /* Usage capture is observational. */ }
+                            }
+                            next(null, chunk);
+                        },
+                        flush(next) {
+                            const usage = usageCapture?.finish() || null;
+                            if (status >= 400) finalizeUsage('failed', `UPSTREAM_HTTP_${status}`, usage);
+                            else if (usageCapture?.limitExceeded) finalizeUsage('incomplete', 'USAGE_CAPTURE_LIMIT', usage);
+                            else if (usage) finalizeUsage('complete', undefined, usage);
+                            else finalizeUsage('incomplete', compressed ? 'USAGE_COMPRESSED_RESPONSE' : 'USAGE_METADATA_MISSING');
+                            next();
+                        },
+                    });
+                    const upstreamBroken = () => {
+                        usageTap.destroy();
+                        if (status >= 400) finalizeUsage('failed', `UPSTREAM_HTTP_${status}`, usageCapture?.finish() || undefined);
+                        else finalizeUsage('incomplete', 'UPSTREAM_RESPONSE_STREAM_FAILED', usageCapture?.finish() || undefined);
+                        if (entry) entry.error ||= 'GOOGLE_UPSTREAM_FAILED: The Google response was interrupted.';
+                        response.destroy();
+                    };
+                    upstreamResponse.once('error', upstreamBroken);
+                    upstreamResponse.once('aborted', upstreamBroken);
+                    upstreamResponse.once('close', () => { if (!upstreamResponse.readableEnded) upstreamBroken(); });
+                    usageTap.once('close', () => upstreamResponse.destroy());
+                    upstreamResponse.pipe(usageTap).pipe(response);
                 });
                 operation.upstream = upstream;
                 upstream.once('error', () => fail(502, 'GOOGLE_UPSTREAM_FAILED', 'The Google connection failed.'));
@@ -432,6 +526,7 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
                     const checked = await stRuntime.getOpenAIConfig({ user: { directories } }, connection, false, resolved.credentialSnapshot);
                     const state = { key: saved.key, connection, directories, ...policy, debugLocalAccess: saved.debugLocalAccess,
                         credentialSnapshot: resolved.credentialSnapshot, ownerHandle: request.user.profile?.handle,
+                        credentialMeta: checked?.credentialMeta ?? resolved.credentialMeta ?? null,
                         logSecrets: [...credentialValues(resolved.logCredential), ...credentialValues(resolved.credentialSnapshot), ...credentialValues(checked?.logCredential)] };
                     await commit(id, revision, directories, state, false);
                 } catch (cause) {
@@ -470,14 +565,14 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
                 if (!connection) throw new PluginError(400, 'INVALID_CONNECTION', 'A Google connection is required.');
                 const directories = { ...request.user.directories };
                 const resolved = body.connection === undefined && previous
-                    ? { connection, credentialSnapshot: previous.credentialSnapshot }
+                    ? { connection, credentialSnapshot: previous.credentialSnapshot, credentialMeta: previous.credentialMeta }
                     : stRuntime.resolveOpenAIConnection({ user: { directories } }, connection);
                 connection = resolved.connection;
                 const policy = validateBridgePolicy(body, previous, connection);
                 const checkedConfig = await stRuntime.getOpenAIConfig({ user: { directories } }, connection, false, resolved.credentialSnapshot);
                 if (closed || revisions.get(id) !== revision) throw new PluginError(409, 'BRIDGE_UPDATE_SUPERSEDED', 'A newer bridge update replaced this request.');
                 const key = previous && !body.rotateKey ? previous.key : randomBytes(32).toString('base64url');
-                const state = { key, connection, directories, logSecrets: [...credentialValues(resolved.logCredential), ...credentialValues(resolved.credentialSnapshot), ...credentialValues(checkedConfig?.logCredential), checkedConfig?.headers?.Authorization, checkedConfig?.headers?.Authorization?.replace(/^Bearer /u, '')], credentialSnapshot: resolved.credentialSnapshot, debugLocalAccess: body.debugLocalAccess ?? previous?.debugLocalAccess ?? false };
+                const state = { key, connection, directories, credentialMeta: checkedConfig?.credentialMeta ?? resolved.credentialMeta ?? null, logSecrets: [...credentialValues(resolved.logCredential), ...credentialValues(resolved.credentialSnapshot), ...credentialValues(checkedConfig?.logCredential), checkedConfig?.headers?.Authorization, checkedConfig?.headers?.Authorization?.replace(/^Bearer /u, '')], credentialSnapshot: resolved.credentialSnapshot, debugLocalAccess: body.debugLocalAccess ?? previous?.debugLocalAccess ?? false };
                 Object.assign(state, policy);
                 state.ownerHandle = typeof request.user?.profile?.handle === 'string' ? request.user.profile.handle : previous?.ownerHandle;
                 await commit(id, revision, directories, state);

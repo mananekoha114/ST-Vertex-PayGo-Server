@@ -129,11 +129,107 @@ async function loadStRuntime({
             : secretsModule.readSecret(directories, key);
     };
 
+    const sensitiveFragments = rawSecret => {
+        if (typeof rawSecret !== 'string' || !rawSecret) return [];
+        const fragments = new Set([rawSecret]);
+        const trimmedSecret = rawSecret.trim();
+        if (trimmedSecret) fragments.add(trimmedSecret);
+        try {
+            const parsed = JSON.parse(rawSecret);
+            if (typeof parsed?.private_key === 'string' && parsed.private_key) {
+                fragments.add(parsed.private_key);
+                const trimmedKey = parsed.private_key.trim();
+                if (trimmedKey) fragments.add(trimmedKey);
+                fragments.add(JSON.stringify(parsed.private_key).slice(1, -1));
+            }
+        } catch { /* Plain API keys are not JSON. */ }
+        return [...fragments];
+    };
+
+    const sanitizeCredentialLabel = (rawLabel, rawSecret) => {
+        if (typeof rawLabel !== 'string') return null;
+        const trimmed = rawLabel.trim();
+        if (!trimmed) return null;
+        if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/u.test(trimmed)) return null;
+        const sensitive = sensitiveFragments(rawSecret);
+        for (const fragment of sensitive) {
+            if (trimmed === fragment || trimmed.includes(fragment)) return null;
+        }
+        const sliced = trimmed.slice(0, 120).trim();
+        if (!sliced) return null;
+        for (const fragment of sensitive) {
+            if (sliced === fragment || sliced.includes(fragment)) return null;
+        }
+        return sliced;
+    };
+
+    const readSecretEntries = (directories, secretKey) => {
+        if (!directories || !secretKey) return null;
+        if (typeof secretsModule.SecretManager === 'function') {
+            try {
+                const entries = new secretsModule.SecretManager(directories).getSecretState()?.[secretKey];
+                if (Array.isArray(entries)) return entries;
+            } catch { /* Fall back to readSecretState or legacy metadata. */ }
+        }
+        if (typeof secretsModule.readSecretState === 'function') {
+            try {
+                const entries = secretsModule.readSecretState(directories)?.[secretKey];
+                if (Array.isArray(entries)) return entries;
+            } catch { /* Fall back to legacy metadata. */ }
+        }
+        return null;
+    };
+
+    const resolveReverseProxyCredentialMeta = (reverseProxy, proxyPassword) => {
+        try {
+            const url = new URL(reverseProxy);
+            const cleanPath = url.pathname.replace(/\/+$/u, '');
+            const normalized = `${url.origin}${cleanPath}`;
+            const credentialId = `proxy:${normalized.slice(0, 200)}`;
+            const rawLabel = `${url.host}${cleanPath}`;
+            const credentialLabel = sanitizeCredentialLabel(rawLabel, proxyPassword);
+            return { credentialId, credentialLabel };
+        } catch {
+            return { credentialId: null, credentialLabel: null };
+        }
+    };
+
+    const resolveSecretCredentialMeta = (directories, matchedSecretKey, explicitSecretId, rawSecret, cachedEntries = undefined) => {
+        if (!matchedSecretKey) return { credentialId: null, credentialLabel: null };
+        const entries = cachedEntries !== undefined ? cachedEntries : readSecretEntries(directories, matchedSecretKey);
+        if (explicitSecretId) {
+            const matchedEntry = Array.isArray(entries)
+                ? entries.find(entry => entry && entry.id === explicitSecretId)
+                : undefined;
+            return {
+                credentialId: `secret:${matchedSecretKey}:${explicitSecretId}`,
+                credentialLabel: sanitizeCredentialLabel(matchedEntry?.label, rawSecret),
+            };
+        }
+        const activeEntry = Array.isArray(entries)
+            ? entries.find(entry => entry?.active && typeof entry.id === 'string')
+            : undefined;
+        if (activeEntry) {
+            return {
+                credentialId: `secret:${matchedSecretKey}:${activeEntry.id}`,
+                credentialLabel: sanitizeCredentialLabel(activeEntry.label, rawSecret),
+            };
+        }
+        return {
+            credentialId: `legacy:${matchedSecretKey}`,
+            credentialLabel: null,
+        };
+    };
+
     const getGoogleApiConfig = async (request, model, endpoint) => {
         // Match the host: a reverse proxy owns its credentials for either
         // source, even when a saved profile also carries an explicit secret ID.
         if (request?.body?.reverse_proxy) {
-            return googleModule.getGoogleApiConfig(request, model, endpoint);
+            const config = await googleModule.getGoogleApiConfig(request, model, endpoint);
+            return {
+                ...config,
+                credentialMeta: resolveReverseProxyCredentialMeta(request.body.reverse_proxy, request.body.proxy_password),
+            };
         }
         const rawSecretId = request?.body?.secret_id ?? request?.body?.secretId;
         const secretId = typeof rawSecretId === 'string' ? rawSecretId.trim() : '';
@@ -233,6 +329,7 @@ async function loadStRuntime({
                 return {
                     url: `${baseUrl}${pathPrefix}/publishers/google/models/${model}:${endpoint}`,
                     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': credential },
+                    credentialMeta: resolveSecretCredentialMeta(directories, secretsModule.SECRET_KEYS.VERTEXAI, secretId, credential),
                 };
             }
 
@@ -246,6 +343,7 @@ async function loadStRuntime({
                 url: `${baseUrl}/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${endpoint}`,
                 headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
                 oauthCacheKey,
+                credentialMeta: resolveSecretCredentialMeta(directories, secretsModule.SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, secretId, credential),
             };
         }
 
@@ -273,6 +371,7 @@ async function loadStRuntime({
         return {
             ...config,
             headers: { ...config.headers, 'x-goog-api-key': apiKey },
+            credentialMeta: resolveSecretCredentialMeta(directories, secretsModule.SECRET_KEYS.MAKERSUITE, secretId, apiKey),
         };
     };
 
@@ -280,14 +379,20 @@ async function loadStRuntime({
         const directories = request?.user?.directories;
         if (!directories?.root) throw new PluginError(401, 'AUTHENTICATED_USER_REQUIRED', 'An authenticated user is required.');
         const secretKey = connection.source === 'makersuite' ? secretsModule.SECRET_KEYS.MAKERSUITE : secretsModule.SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT;
+        const entries = readSecretEntries(directories, secretKey);
         let secretId = connection.secretId;
-        if (!secretId && typeof secretsModule.readSecretState === 'function') {
-            const entries = secretsModule.readSecretState(directories)?.[secretKey];
-            if (Array.isArray(entries)) secretId = entries.find(entry => entry?.active && typeof entry.id === 'string')?.id;
+        if (!secretId && Array.isArray(entries)) {
+            secretId = entries.find(entry => entry?.active && typeof entry.id === 'string')?.id;
         }
         const credential = readHostSecret(directories, secretKey, secretId);
         if (typeof credential !== 'string' || !credential) throw new PluginError(400, 'GOOGLE_SECRET_NOT_FOUND', 'The selected Google credential was not found.');
-        return { connection: Object.freeze({ ...connection, ...(secretId ? { secretId } : {}) }), credentialSnapshot: secretId ? undefined : credential, logCredential: credential };
+        const credentialMeta = resolveSecretCredentialMeta(directories, secretKey, secretId, credential, entries);
+        return {
+            connection: Object.freeze({ ...connection, ...(secretId ? { secretId } : {}) }),
+            credentialSnapshot: secretId ? undefined : credential,
+            logCredential: credential,
+            credentialMeta,
+        };
     };
 
     const getOpenAIConfig = async (request, connection, authenticate = true, credentialSnapshot) => {
@@ -303,7 +408,8 @@ async function loadStRuntime({
         if (source === 'makersuite') {
             const apiKey = credentialSnapshot ?? readHostSecret(directories, secretsModule.SECRET_KEYS.MAKERSUITE, secretId);
             if (!apiKey || typeof apiKey !== 'string') throw new PluginError(400, 'GOOGLE_SECRET_NOT_FOUND', 'The selected Google AI Studio secret was not found.');
-            return { target: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', headers: { Authorization: `Bearer ${apiKey}` }, logCredential: apiKey };
+            const credentialMeta = resolveSecretCredentialMeta(directories, secretsModule.SECRET_KEYS.MAKERSUITE, secretId, apiKey);
+            return { target: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', headers: { Authorization: `Bearer ${apiKey}` }, logCredential: apiKey, credentialMeta };
         }
         if (source !== 'vertexai' || connection.authMode !== 'full') throw new PluginError(400, 'VERTEX_AUTH_UNSUPPORTED', 'Vertex AI requires full service-account authentication.');
         if (useHostAccessTokenFallback && !hasHostVertexFullHelpers()) {
@@ -311,11 +417,12 @@ async function loadStRuntime({
         }
         const serialized = credentialSnapshot ?? readHostSecret(directories, secretsModule.SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, secretId);
         if (!serialized || typeof serialized !== 'string') throw new PluginError(400, 'GOOGLE_SECRET_NOT_FOUND', 'The selected Vertex service account was not found.');
+        const credentialMeta = resolveSecretCredentialMeta(directories, secretsModule.SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, secretId, serialized);
         const host = vertexApiHost(region);
         if (!authenticate) {
             const { projectId } = vertexOAuth.validateServiceAccount(serialized, googleModule);
             const target = `https://${host}/v1/projects/${projectId}/locations/${region}/endpoints/openapi/chat/completions`;
-            return { target, logCredential: serialized };
+            return { target, logCredential: serialized, credentialMeta };
         }
         const { projectId, accessToken, oauthCacheKey } = await vertexOAuth.authenticateServiceAccount({
             userRoot: directories.root,
@@ -324,7 +431,7 @@ async function loadStRuntime({
             useHostAccessTokenFallback,
         });
         const target = `https://${host}/v1/projects/${projectId}/locations/${region}/endpoints/openapi/chat/completions`;
-        return { target, headers: { Authorization: `Bearer ${accessToken}` }, logCredential: serialized, oauthCacheKey };
+        return { target, headers: { Authorization: `Bearer ${accessToken}` }, logCredential: serialized, oauthCacheKey, credentialMeta };
     };
 
     const listBridgeUsers = async () => {

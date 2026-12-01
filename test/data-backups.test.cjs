@@ -246,3 +246,79 @@ test('failure to commit the restored journal rolls back data instead of publishi
     assert.match(fs.readFileSync(f.file(f.alice, FILES[0]), 'utf8'), /current/u);
     assert.equal(service.list(f.alice).pending.status, 'failed');
 });
+
+test('data backups preserve usage records with null chatId, credential metadata, and requestOrigin across backup/restore', async t => {
+    const f = fixture(t);
+    const ledgerPath = f.file(f.alice, FILES[0]);
+    fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+    const records = [
+        {
+            id: 'rec-chat',
+            chatId: 'chat-1',
+            createdAt: '2026-03-01T00:00:00.000Z',
+            model: 'gemini-2.5-pro',
+            source: 'vertexai',
+            tier: 'standard',
+            region: 'global',
+            stream: true,
+            status: 'complete',
+            usage: { promptTokenCount: 10, candidatesTokenCount: 20 },
+            price: null,
+            credentialId: 'secret:vertexai_service_account_json:sa-1',
+            credentialLabel: 'Prod SA',
+            requestOrigin: 'chat',
+        },
+        {
+            id: 'rec-bridge',
+            chatId: null,
+            createdAt: '2026-03-01T00:01:00.000Z',
+            model: 'gemini-2.5-flash',
+            source: 'makersuite',
+            tier: 'standard',
+            region: null,
+            stream: false,
+            status: 'complete',
+            usage: { promptTokenCount: 5, candidatesTokenCount: 8 },
+            price: null,
+            credentialId: 'secret:api_key_makersuite:ms-1',
+            credentialLabel: 'Studio Key',
+            requestOrigin: 'bridge',
+        },
+        {
+            id: 'rec-bg',
+            chatId: null,
+            createdAt: '2026-03-01T00:02:00.000Z',
+            model: 'gemini-2.5-flash',
+            source: 'makersuite',
+            tier: 'standard',
+            region: null,
+            stream: false,
+            status: 'complete',
+            usage: { promptTokenCount: 2, candidatesTokenCount: 3 },
+            price: null,
+            credentialId: 'proxy:https://proxy.example.com/v1',
+            credentialLabel: 'proxy.example.com/v1',
+            requestOrigin: 'background',
+        },
+    ];
+    const originalContent = `${records.map(record => JSON.stringify(record)).join('\n')}\n`;
+    fs.writeFileSync(ledgerPath, originalContent, 'utf8');
+
+    const service = f.make();
+    await service.initialize();
+    const listed = service.list(f.alice);
+    assert.equal(listed.entries.length, 1);
+    assert.equal(listed.entries[0].restorable, true);
+
+    fs.writeFileSync(ledgerPath, `${JSON.stringify({ id: 'overwritten', chatId: 'other' })}\n`, 'utf8');
+    service.schedule(f.alice, listed.entries[0].id);
+    await f.make().initialize();
+
+    const restored = fs.readFileSync(ledgerPath, 'utf8');
+    assert.equal(restored, originalContent);
+    const parsed = restored.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(parsed[1].chatId, null);
+    assert.equal(parsed[1].requestOrigin, 'bridge');
+    assert.equal(parsed[1].credentialId, 'secret:api_key_makersuite:ms-1');
+    assert.equal(parsed[2].credentialLabel, 'proxy.example.com/v1');
+});

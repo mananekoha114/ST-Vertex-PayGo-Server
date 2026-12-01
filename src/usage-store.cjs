@@ -6,6 +6,31 @@ const { randomUUID } = require('node:crypto');
 
 const STORE_DIRECTORY = 'vertex-paygo';
 const STORE_FILE = 'usage-ledger.jsonl';
+const UNASSIGNED_CREDENTIAL_ID = '__unassigned__';
+
+function matchesRange(record, fromMs, toMs) {
+    if (fromMs === undefined && toMs === undefined) return true;
+    const createdMs = Date.parse(record.createdAt);
+    if (!Number.isFinite(createdMs)) return false;
+    if (fromMs !== undefined && createdMs < fromMs) return false;
+    if (toMs !== undefined && createdMs > toMs) return false;
+    return true;
+}
+
+function paginateRecords(all, { cursor, limit }) {
+    const pageSize = parseLimit(limit);
+    const position = decodeCursor(cursor);
+    if (pageSize === null || !position) return null;
+    const snapshot = position.snapshot === undefined ? all.length : Math.min(position.snapshot, all.length);
+    const records = all.slice(0, snapshot);
+    const page = records.slice(position.offset, position.offset + pageSize);
+    const nextOffset = position.offset + page.length;
+    const truncated = nextOffset < records.length;
+    return {
+        records: clone(page),
+        ...(truncated ? { nextCursor: encodeCursor(nextOffset, snapshot), truncated: true } : {}),
+    };
+}
 
 function ledgerPathForUser(user) {
     const root = user?.directories?.root;
@@ -95,12 +120,24 @@ class UsageStore {
 
     create(user, details) {
         const file = ledgerPathForUser(user);
-        if (!file || !details.chatId) return null;
+        if (!file) return null;
         this.#recover(file, this.#read(file));
+        const chatId = details.chatId ?? null;
         const record = {
-            id: randomUUID(), chatId: details.chatId, createdAt: new Date(this.now()).toISOString(),
-            model: details.model, source: details.source, tier: details.tier, region: details.region,
-            stream: details.stream, status: 'pending', usage: null, price: clone(details.price),
+            id: randomUUID(),
+            chatId,
+            createdAt: new Date(this.now()).toISOString(),
+            model: details.model,
+            source: details.source,
+            tier: details.tier,
+            region: details.region ?? null,
+            stream: details.stream,
+            status: 'pending',
+            usage: null,
+            price: clone(details.price ?? null),
+            credentialId: details.credentialId ?? null,
+            credentialLabel: details.credentialLabel ?? null,
+            requestOrigin: details.requestOrigin ?? (chatId ? 'chat' : 'background'),
         };
         this.#append(file, record);
         this.indexes.get(file)?.set(record.id, record);
@@ -125,20 +162,106 @@ class UsageStore {
     list(user, chatId, options = undefined) {
         const file = ledgerPathForUser(user);
         if (!file) return null;
-        const all = this.#recover(file, this.#read(file)).filter(record => record.chatId === chatId);
+        const all = typeof chatId === 'string' && chatId.length > 0
+            ? this.#recover(file, this.#read(file)).filter(record => typeof record.chatId === 'string' && record.chatId === chatId)
+            : [];
         if (options === undefined) return clone(all);
-        const { cursor, limit } = options;
-        const pageSize = parseLimit(limit);
-        const position = decodeCursor(cursor);
-        if (pageSize === null || !position) return null;
-        const snapshot = position.snapshot === undefined ? all.length : Math.min(position.snapshot, all.length);
-        const records = all.slice(0, snapshot);
-        const page = records.slice(position.offset, position.offset + pageSize);
-        const nextOffset = position.offset + page.length;
-        const truncated = nextOffset < records.length;
+        return paginateRecords(all, options);
+    }
+
+    query(user, { scope = 'chat', chatId, credentialId, fromMs, toMs, cursor, limit } = {}) {
+        const file = ledgerPathForUser(user);
+        if (!file) return null;
+        if (scope !== 'chat' && scope !== 'credential') return null;
+        if (scope === 'chat' && (typeof chatId !== 'string' || chatId.length === 0)) return null;
+        let all = this.#recover(file, this.#read(file));
+        if (scope === 'chat') {
+            all = all.filter(record => typeof record.chatId === 'string' && record.chatId === chatId);
+        } else if (credentialId === UNASSIGNED_CREDENTIAL_ID) {
+            all = all.filter(record => !record.credentialId);
+        } else if (credentialId !== undefined) {
+            all = all.filter(record => record.credentialId === credentialId);
+        }
+        if (fromMs !== undefined || toMs !== undefined) {
+            all = all.filter(record => matchesRange(record, fromMs, toMs));
+        }
+        return paginateRecords(all, { cursor, limit });
+    }
+
+    catalog(user, { fromMs, toMs } = {}) {
+        const file = ledgerPathForUser(user);
+        if (!file) return null;
+        let records = this.#recover(file, this.#read(file));
+        if (fromMs !== undefined || toMs !== undefined) {
+            records = records.filter(record => matchesRange(record, fromMs, toMs));
+        }
+        const conversations = new Map();
+        const credentials = new Map();
+        for (const record of records) {
+            const createdAt = typeof record.createdAt === 'string' ? record.createdAt : '';
+            const parsedMs = Date.parse(createdAt);
+            const createdMs = Number.isFinite(parsedMs) ? parsedMs : -Infinity;
+
+            if (typeof record.chatId === 'string' && record.chatId.length > 0) {
+                const existing = conversations.get(record.chatId);
+                if (!existing) {
+                    conversations.set(record.chatId, {
+                        chatId: record.chatId,
+                        requestCount: 1,
+                        lastCreatedAt: createdAt,
+                        lastMs: createdMs,
+                    });
+                } else {
+                    existing.requestCount += 1;
+                    if (createdMs >= existing.lastMs) {
+                        existing.lastMs = createdMs;
+                        existing.lastCreatedAt = createdAt;
+                    }
+                }
+            }
+
+            const credId = record.credentialId || UNASSIGNED_CREDENTIAL_ID;
+            const isUnassigned = credId === UNASSIGNED_CREDENTIAL_ID;
+            const label = isUnassigned ? null : (record.credentialLabel ?? null);
+            const source = record.source ?? null;
+            const existingCred = credentials.get(credId);
+            if (!existingCred) {
+                credentials.set(credId, {
+                    credentialId: credId,
+                    credentialLabel: label,
+                    source,
+                    requestCount: 1,
+                    lastCreatedAt: createdAt,
+                    lastMs: createdMs,
+                });
+            } else {
+                existingCred.requestCount += 1;
+                if (createdMs >= existingCred.lastMs) {
+                    existingCred.lastMs = createdMs;
+                    existingCred.lastCreatedAt = createdAt;
+                    if (!isUnassigned && label !== null) existingCred.credentialLabel = label;
+                    if (source !== null) existingCred.source = source;
+                } else if (!isUnassigned && existingCred.credentialLabel === null && label !== null) {
+                    existingCred.credentialLabel = label;
+                }
+            }
+        }
+        const byNewest = (a, b, key) => (b.lastMs - a.lastMs)
+            || b.lastCreatedAt.localeCompare(a.lastCreatedAt)
+            || a[key].localeCompare(b[key]);
         return {
-            records: clone(page),
-            ...(truncated ? { nextCursor: encodeCursor(nextOffset, snapshot), truncated: true } : {}),
+            conversations: [...conversations.values()]
+                .sort((a, b) => byNewest(a, b, 'chatId'))
+                .map(({ chatId, requestCount, lastCreatedAt }) => ({ chatId, requestCount, lastCreatedAt })),
+            credentials: [...credentials.values()]
+                .sort((a, b) => byNewest(a, b, 'credentialId'))
+                .map(({ credentialId, credentialLabel, source, requestCount, lastCreatedAt }) => ({
+                    credentialId,
+                    credentialLabel,
+                    source,
+                    requestCount,
+                    lastCreatedAt,
+                })),
         };
     }
 
@@ -148,12 +271,14 @@ class UsageStore {
         this.#recover(file, this.#read(file));
         const index = this.indexes.get(file);
         const matched = [];
-        for (const id of ids) {
-            const record = index?.get(id);
-            if (record && record.chatId === chatId) matched.push(record);
+        if (typeof chatId === 'string' && chatId.length > 0) {
+            for (const id of ids) {
+                const record = index?.get(id);
+                if (record && typeof record.chatId === 'string' && record.chatId === chatId) matched.push(record);
+            }
         }
         return { records: clone(matched), truncated: false };
     }
 }
 
-module.exports = { STORE_DIRECTORY, STORE_FILE, UsageStore, ledgerPathForUser };
+module.exports = { STORE_DIRECTORY, STORE_FILE, UNASSIGNED_CREDENTIAL_ID, UsageStore, ledgerPathForUser };

@@ -46,9 +46,36 @@ function usageFromJson(value) {
     return sanitizeUsage(value?.usageMetadata);
 }
 
+function nonNegativeInt(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function normalizeOpenAIUsage(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const prompt = nonNegativeInt(value.prompt_tokens);
+    const completion = nonNegativeInt(value.completion_tokens);
+    const total = nonNegativeInt(value.total_tokens);
+    const cached = nonNegativeInt(value.prompt_tokens_details?.cached_tokens);
+    const thoughts = nonNegativeInt(value.completion_tokens_details?.reasoning_tokens);
+    const usage = {};
+    if (prompt !== undefined) usage.promptTokenCount = prompt;
+    if (cached !== undefined) usage.cachedContentTokenCount = cached;
+    if (completion !== undefined) usage.candidatesTokenCount = Math.max(0, completion - (thoughts ?? 0));
+    if (thoughts !== undefined) usage.thoughtsTokenCount = thoughts;
+    if (total !== undefined) usage.totalTokenCount = total;
+    return Object.keys(usage).length ? usage : null;
+}
+
+function openaiUsageFromJson(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    return normalizeOpenAIUsage(value.usage);
+}
+
 class TopLevelUsageScanner {
-    constructor(limit) {
+    constructor(limit, { fieldName = 'usageMetadata', parse = sanitizeUsage } = {}) {
         this.limit = limit;
+        this.fieldName = fieldName;
+        this.parse = parse;
         this.depth = 0;
         this.inString = false;
         this.escape = false;
@@ -81,7 +108,7 @@ class TopLevelUsageScanner {
             else if (character === '{') this.captureDepth += 1;
             else if (character === '}' && --this.captureDepth === 0) {
                 if (!this.limitExceeded) {
-                    try { this.usage = sanitizeUsage(JSON.parse(this.capture)) || this.usage; } catch { /* Ignore malformed metadata. */ }
+                    try { this.usage = this.parse(JSON.parse(this.capture)) || this.usage; } catch { /* Ignore malformed metadata. */ }
                 }
                 this.capture = null;
             }
@@ -99,6 +126,9 @@ class TopLevelUsageScanner {
                 }
             } else if (this.readingKey && this.key.length < 64) this.key += character;
             return;
+        }
+        if (this.depth === 1 && this.awaitingUsage && character !== '{' && !/\s/u.test(character)) {
+            this.awaitingUsage = false;
         }
         if (character === '"') {
             this.inString = true;
@@ -126,7 +156,7 @@ class TopLevelUsageScanner {
             return;
         }
         if (this.depth === 1 && character === ':' && this.pendingKey) {
-            this.awaitingUsage = this.pendingKey === 'usageMetadata';
+            this.awaitingUsage = this.pendingKey === this.fieldName;
             this.pendingKey = null;
             return;
         }
@@ -208,4 +238,79 @@ class UsageCapture {
     }
 }
 
-module.exports = { TopLevelUsageScanner, UsageCapture, sanitizeUsage, usageFromJson };
+class OpenAIUsageCapture {
+    constructor({ stream, maxBufferBytes = 256 * 1024 } = {}) {
+        this.stream = stream;
+        this.maxBufferBytes = maxBufferBytes;
+        this.buffer = '';
+        this.decoder = new StringDecoder('utf8');
+        this.usage = null;
+        this.limitExceeded = false;
+        this.droppingEvent = false;
+        this.scanner = stream
+            ? null
+            : new TopLevelUsageScanner(maxBufferBytes, { fieldName: 'usage', parse: normalizeOpenAIUsage });
+    }
+
+    #merge(usage) {
+        if (usage) {
+            this.usage = { ...(this.usage || {}), ...usage };
+            this.limitExceeded = false;
+        }
+    }
+
+    #event(event) {
+        const data = event.split(/\r?\n/u).filter(line => line.startsWith('data:'))
+            .map(line => line.slice(5).trimStart()).join('\n');
+        if (!data || data === '[DONE]') return;
+        try { this.#merge(openaiUsageFromJson(JSON.parse(data))); } catch { /* Observation cannot break forwarding. */ }
+    }
+
+    #streamText(text) {
+        this.buffer += text;
+        for (;;) {
+            const match = /\r?\n\r?\n/u.exec(this.buffer);
+            if (!match) break;
+            const event = this.buffer.slice(0, match.index);
+            this.buffer = this.buffer.slice(match.index + match[0].length);
+            if (!this.droppingEvent && Buffer.byteLength(event) <= this.maxBufferBytes) this.#event(event);
+            else if (!this.droppingEvent) this.limitExceeded = true;
+            this.droppingEvent = false;
+        }
+        if (Buffer.byteLength(this.buffer) > this.maxBufferBytes) {
+            this.limitExceeded = true;
+            this.droppingEvent = true;
+            this.buffer = this.buffer.slice(-3);
+        }
+    }
+
+    write(chunk) {
+        const text = this.decoder.write(chunk);
+        if (this.stream) this.#streamText(text);
+        else this.scanner.write(text);
+    }
+
+    finish() {
+        const tail = this.decoder.end();
+        if (this.stream) {
+            this.#streamText(tail);
+            if (this.buffer && !this.droppingEvent) this.#event(this.buffer);
+        } else {
+            this.scanner.write(tail);
+            this.#merge(this.scanner.usage);
+            this.limitExceeded ||= this.scanner.limitExceeded;
+        }
+        this.buffer = '';
+        return this.usage ? { ...this.usage } : null;
+    }
+}
+
+module.exports = {
+    OpenAIUsageCapture,
+    TopLevelUsageScanner,
+    UsageCapture,
+    normalizeOpenAIUsage,
+    openaiUsageFromJson,
+    sanitizeUsage,
+    usageFromJson,
+};

@@ -212,7 +212,7 @@ test('route registration exposes handshake, prepare, and fail-closed sink', () =
     assert.equal(response.body.transport, 'loopback-http');
     assert.equal(response.body.pluginVersion, '0.6.1');
     assert.equal(response.body.sillyTavern.compatibleRange, '>=1.16.0');
-    assert.deepEqual(response.body.capabilities, { logs: true, clientLogging: true, usage: true, nativeGemini4: true, vertexMultiRegions: ['us', 'eu'], dataBackups: false, updater: false, openaiBridge: false, openaiBridgeDebug: false, openaiBridgeLogs: false, openaiBridgeGateway: false, openaiBridgePersistence: false });
+    assert.deepEqual(response.body.capabilities, { logs: true, clientLogging: true, usage: true, credentialUsage: true, nativeGemini4: true, vertexMultiRegions: ['us', 'eu'], dataBackups: false, updater: false, openaiBridge: false, openaiBridgeDebug: false, openaiBridgeLogs: false, openaiBridgeGateway: false, openaiBridgePersistence: false });
     assert.equal(Object.hasOwn(response.body, 'port'), false);
     assert.deepEqual(logEvents, []);
 
@@ -471,4 +471,204 @@ test('missing active secrets fail with specific 400 codes and explicit secret_id
         user,
     }, 'gemini-2.5-pro', 'generateContent');
     assert.equal(afterClear.headers.Authorization, 'Bearer token-3-jwt-profile@profile-project.iam.gserviceaccount.com');
+});
+
+test('st-runtime resolves non-sensitive credentialMeta for reverse proxy, SecretManager, Vertex fallback, base_url, and legacy secrets', async () => {
+    const rawStudioKey = 'AIzaSy-secret-studio-key-12345';
+    const rawExpressKey = 'AQ.express-secret-key-67890';
+    const saPrivateKey = '-----BEGIN PRIVATE KEY-----\nSUPERSECRETKEYDATA\n-----END PRIVATE KEY-----\n';
+    const saJson = JSON.stringify({
+        project_id: 'meta-project',
+        client_email: 'meta@meta-project.iam.gserviceaccount.com',
+        private_key: saPrivateKey,
+    });
+    const longLabel = `   ${'L'.repeat(150)}   `;
+
+    class FakeSecretManager {
+        constructor(directories) {
+            this.directories = directories;
+        }
+        getSecretState() {
+            return {
+                api_key_makersuite: [
+                    { id: 'ms-active', active: true, label: '  Personal AI Studio  ' },
+                    { id: 'ms-leaked', active: false, label: `key:${rawStudioKey}` },
+                    { id: 'ms-long', active: false, label: longLabel },
+                ],
+                api_key_vertexai: [
+                    { id: 'vx-express', active: true, label: 'Express Primary' },
+                ],
+                vertexai_service_account_json: [
+                    { id: 'vx-sa', active: true, label: 'Prod Vertex SA' },
+                    { id: 'vx-sa-leaked', active: false, label: `leaked ${saPrivateKey}` },
+                ],
+            };
+        }
+    }
+
+    const runtime = await loadStRuntime({
+        readFile: async () => JSON.stringify({ name: 'sillytavern', version: '1.18.0' }),
+        importModule: async specifier => {
+            if (specifier.endsWith('/secrets.js')) {
+                return {
+                    SECRET_KEYS: {
+                        MAKERSUITE: 'api_key_makersuite',
+                        VERTEXAI: 'api_key_vertexai',
+                        VERTEXAI_SERVICE_ACCOUNT: 'vertexai_service_account_json',
+                    },
+                    SecretManager: FakeSecretManager,
+                    readSecret: (_directories, key, id) => {
+                        if (key === 'api_key_makersuite') {
+                            return ['ms-active', 'ms-leaked', 'ms-long', undefined, ''].includes(id) ? rawStudioKey : '';
+                        }
+                        if (key === 'api_key_vertexai') {
+                            return ['vx-express', undefined, ''].includes(id) ? rawExpressKey : '';
+                        }
+                        if (key === 'vertexai_service_account_json') {
+                            return ['vx-sa', 'vx-sa-leaked', undefined, ''].includes(id) ? saJson : '';
+                        }
+                        return '';
+                    },
+                };
+            }
+            return {
+                getGoogleApiConfig: async (request, model, endpoint) => ({
+                    url: request.body.reverse_proxy
+                        ? `${request.body.reverse_proxy.replace(/\/+$/u, '')}/v1beta/models/${model}:${endpoint}`
+                        : `https://generativelanguage.googleapis.com/v1beta/models/${model}:${endpoint}`,
+                    headers: { 'Content-Type': 'application/json' },
+                }),
+                getProjectIdFromServiceAccount: account => account.project_id,
+                generateJWTToken: async () => 'jwt-meta',
+                getAccessToken: async () => 'token-meta',
+            };
+        },
+    });
+    const user = { directories: { root: 'meta-user' } };
+
+    // 1. Reverse proxy strips credentials, query, hash, trailing slashes, and never includes proxy_password.
+    const proxyConfig = await runtime.getGoogleApiConfig({
+        body: {
+            api: 'makersuite',
+            reverse_proxy: 'https://user:pass@proxy.example.com:8443/v1/google/?key=leak#frag',
+            proxy_password: 'super-secret-proxy-password',
+        },
+        user,
+    }, 'gemini-2.5-flash', 'generateContent');
+    assert.deepEqual(proxyConfig.credentialMeta, {
+        credentialId: 'proxy:https://proxy.example.com:8443/v1/google',
+        credentialLabel: 'proxy.example.com:8443/v1/google',
+    });
+
+    const proxyRootConfig = await runtime.getGoogleApiConfig({
+        body: {
+            api: 'vertexai',
+            reverse_proxy: 'https://gateway.example.com/',
+            proxy_password: 'proxy-password-never-stored',
+        },
+        user,
+    }, 'gemini-2.5-flash', 'generateContent');
+    assert.deepEqual(proxyRootConfig.credentialMeta, {
+        credentialId: 'proxy:https://gateway.example.com',
+        credentialLabel: 'gateway.example.com',
+    });
+
+    // 2. Official MakerSuite active secret & custom base_url still resolve official secret metadata.
+    const studioActive = await runtime.getGoogleApiConfig({
+        body: { api: 'makersuite', base_url: 'https://custom-mirror.example/api' },
+        user,
+    }, 'gemini-2.5-flash', 'generateContent');
+    assert.deepEqual(studioActive.credentialMeta, {
+        credentialId: 'secret:api_key_makersuite:ms-active',
+        credentialLabel: 'Personal AI Studio',
+    });
+
+    // 3. Label sanitization drops labels containing raw secret or private_key and caps length at 120.
+    const studioLeaked = await runtime.getGoogleApiConfig({
+        body: { api: 'makersuite', secret_id: 'ms-leaked' },
+        user,
+    }, 'gemini-2.5-flash', 'generateContent');
+    assert.deepEqual(studioLeaked.credentialMeta, {
+        credentialId: 'secret:api_key_makersuite:ms-leaked',
+        credentialLabel: null,
+    });
+    const studioLong = await runtime.getGoogleApiConfig({
+        body: { api: 'makersuite', secret_id: 'ms-long' },
+        user,
+    }, 'gemini-2.5-flash', 'generateContent');
+    assert.equal(studioLong.credentialMeta.credentialId, 'secret:api_key_makersuite:ms-long');
+    assert.equal(studioLong.credentialMeta.credentialLabel, 'L'.repeat(120));
+
+    // 4. Vertex full <-> express fallback uses the ACTUAL matchedSecretKey.
+    const fallbackFull = await runtime.getGoogleApiConfig({
+        body: { api: 'vertexai', vertexai_auth_mode: 'express', vertexai_region: 'global', secret_id: 'vx-sa' },
+        user,
+    }, 'gemini-2.5-pro', 'generateContent');
+    assert.deepEqual(fallbackFull.credentialMeta, {
+        credentialId: 'secret:vertexai_service_account_json:vx-sa',
+        credentialLabel: 'Prod Vertex SA',
+    });
+    const fallbackExpress = await runtime.getGoogleApiConfig({
+        body: { api: 'vertexai', vertexai_auth_mode: 'full', vertexai_region: 'global', secret_id: 'vx-express' },
+        user,
+    }, 'gemini-2.5-flash', 'generateContent');
+    assert.deepEqual(fallbackExpress.credentialMeta, {
+        credentialId: 'secret:api_key_vertexai:vx-express',
+        credentialLabel: 'Express Primary',
+    });
+    const saLeakedLabel = await runtime.getGoogleApiConfig({
+        body: { api: 'vertexai', vertexai_auth_mode: 'full', vertexai_region: 'global', secret_id: 'vx-sa-leaked' },
+        user,
+    }, 'gemini-2.5-pro', 'generateContent');
+    assert.deepEqual(saLeakedLabel.credentialMeta, {
+        credentialId: 'secret:vertexai_service_account_json:vx-sa-leaked',
+        credentialLabel: null,
+    });
+
+    // 5. resolveOpenAIConnection and getOpenAIConfig return matching credentialMeta.
+    const resolvedStudio = runtime.resolveOpenAIConnection({ user }, { source: 'makersuite', model: 'gemini-2.5-flash' });
+    assert.deepEqual(resolvedStudio.credentialMeta, {
+        credentialId: 'secret:api_key_makersuite:ms-active',
+        credentialLabel: 'Personal AI Studio',
+    });
+    const studioOai = await runtime.getOpenAIConfig({ user }, resolvedStudio.connection, true);
+    assert.deepEqual(studioOai.credentialMeta, {
+        credentialId: 'secret:api_key_makersuite:ms-active',
+        credentialLabel: 'Personal AI Studio',
+    });
+    const resolvedVertex = runtime.resolveOpenAIConnection({ user }, { source: 'vertexai', model: 'gemini-2.5-pro', authMode: 'full', region: 'global' });
+    assert.deepEqual(resolvedVertex.credentialMeta, {
+        credentialId: 'secret:vertexai_service_account_json:vx-sa',
+        credentialLabel: 'Prod Vertex SA',
+    });
+    for (const authenticate of [false, true]) {
+        const vertexOai = await runtime.getOpenAIConfig({ user }, resolvedVertex.connection, authenticate);
+        assert.deepEqual(vertexOai.credentialMeta, {
+            credentialId: 'secret:vertexai_service_account_json:vx-sa',
+            credentialLabel: 'Prod Vertex SA',
+        });
+    }
+
+    // 6. Legacy flat secrets without SecretManager / array readSecretState fall back to legacy:<key>.
+    const legacyRuntime = await loadStRuntime({
+        readFile: async () => JSON.stringify({ name: 'sillytavern', version: '1.18.0' }),
+        importModule: async specifier => specifier.endsWith('/secrets.js')
+            ? {
+                SECRET_KEYS: { MAKERSUITE: 'api_key_makersuite', VERTEXAI: 'api_key_vertexai', VERTEXAI_SERVICE_ACCOUNT: 'vertexai_service_account_json' },
+                readSecretState: () => ({ api_key_makersuite: true }),
+                readSecret: () => rawStudioKey,
+            }
+            : {
+                getGoogleApiConfig: async (_req, model, endpoint) => ({
+                    url: `https://generativelanguage.googleapis.com/v1beta/models/${model}:${endpoint}`,
+                    headers: { 'Content-Type': 'application/json' },
+                }),
+            },
+    });
+    const legacyGoogle = await legacyRuntime.getGoogleApiConfig({ body: { api: 'makersuite' }, user }, 'gemini-2.5-flash', 'generateContent');
+    assert.deepEqual(legacyGoogle.credentialMeta, { credentialId: 'legacy:api_key_makersuite', credentialLabel: null });
+    const legacyBridge = legacyRuntime.resolveOpenAIConnection({ user }, { source: 'makersuite', model: 'gemini-2.5-flash' });
+    assert.deepEqual(legacyBridge.credentialMeta, { credentialId: 'legacy:api_key_makersuite', credentialLabel: null });
+    const legacyOai = await legacyRuntime.getOpenAIConfig({ user }, legacyBridge.connection, true, legacyBridge.credentialSnapshot);
+    assert.deepEqual(legacyOai.credentialMeta, { credentialId: 'legacy:api_key_makersuite', credentialLabel: null });
 });
