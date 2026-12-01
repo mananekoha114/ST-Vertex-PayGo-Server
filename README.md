@@ -1,17 +1,17 @@
 # ST Vertex AI PayGo Server Plugin
 
-本项目是前端扩展 `ST-Vertex-PayGo` 的**配套后端插件（Server Plugin）**，为 SillyTavern（酒馆）及 Luker 提供 Google Vertex AI 的 **Standard、PayGo-only、Flex、Priority** 调度能力，并支持 **Google AI Studio 的 Standard 与 Flex** 服务层级及当前对话的 token 用量记录。
+本项目是前端扩展 `ST-Vertex-PayGo` 的**配套后端插件（Server Plugin）**，为 SillyTavern（酒馆）及 Luker 提供 Google Vertex AI 的 **Standard、PayGo-only、Flex、Priority** 调度能力，并支持 **Google AI Studio 的 Standard 与 Flex** 服务层级及按对话、按脱敏凭证维度的 token 用量记录。
 
 > ⚠️ **使用须知**：
 > 1. 本项目**并非**通用的 Google API 外部反代，**亦不包含前端 UI**，必须配合前端扩展 [`ST-Vertex-PayGo`](https://github.com/mananekoha114/ST-Vertex-PayGo) 协同运行。
-> 2. 已经过全面兼容性验证的环境：SillyTavern `1.16.0` / `1.17.0` / `1.18.0`，Luker `2.7.0` (release 分支)。
+> 2. 已经过全面兼容性验证的环境：SillyTavern `1.16.0` / `1.17.0` / `1.18.0`，Luker ≥ `2.7.0`（支持源码、桌面端与 `@funnycups/luker` 全局 CLI）。
 > 3. 本项目为社区独立开源插件，与 SillyTavern、Luker 官方团队或 Google Cloud 官方无商业隶属关系。
 
 ---
 
-## 0.5.0：Google OpenAI 兼容桥接
+## Google OpenAI 兼容桥接
 
-当前配套版本为 **v0.6.0（2026-10-22）**，协议保持 v2。AI Studio 原生通道支持宿主 API 设置中的反向代理地址与代理密码，覆盖 Standard / Flex、流式与非流式以及 Gemini 4。支持 HTTP / HTTPS 和路径前缀（如 `https://proxy.example/gemini`），由宿主追加 API 版本与模型路径；代理启用时只使用代理密码，不读取 Google 官方密钥。Flex 要求上游支持 `service_tier: "flex"`。独立 OpenAI 兼容桥接仍使用下述官方端点。
+当前配套版本为 **v0.6.2（2026-12-02）**，通信协议为 **v3**。AI Studio 与 Vertex AI 原生通道均支持宿主 API 设置中的反向代理地址与代理密码，覆盖各服务层级、流式与非流式以及 Gemini 4。支持 HTTP / HTTPS 和路径前缀（如 `https://proxy.example/gemini`），由宿主追加 API 版本与模型路径；代理启用时按宿主逻辑处理凭据。独立 OpenAI 兼容桥接仍使用下述官方端点。
 
 0.5.0（2026-10-14）提供可选的本机 OpenAI 兼容入口，需配套 0.5.0 前端管理；仅支持 **SillyTavern / Luker，TauriTavern 不支持桥接**。从旧版本升级后，桥接首次仍需用户手动启用；成功启用后会保存设置，并在后续宿主启动时自动恢复。没有保存配置的用户默认关闭。
 
@@ -98,7 +98,7 @@ Vertex Flex 仅在 Gemini 网关模式可用，原生 OpenAI 模式拒绝 Flex�
 - 显式选择的凭据不存在时拒绝，不回退其他账号。宿主不能提供活动凭据 ID 时，使用私有凭据快照；检测到活动凭据改变或删除后停止请求，需手动更新连接。
 - 请求体上限 16 MiB，每用户最多 4 个、全局最多 16 个并发请求；从接收请求起总时限为 180 秒，包含流式输出。下游取消会终止上游生成传输。Google JSON/SSE 响应内容和错误状态直接返回；专用 API 日志记录请求与响应正文，和不记录正文的主聊天诊断日志分开。
 - 宿主的 Vertex OAuth 辅助函数不支持取消：超时或取消后，尚未结束的认证仍占用并发名额，直到认证结束；轮换 key 或重新启用不会重置名额。若宿主认证永久挂起，需重启宿主释放名额。取消的调用不会在认证结束后发起生成请求。
-- 不继承现有 PayGo 层级设置，不建立主聊天用量账本记录。调用插件提供的官方兼容参数由上游判断是否支持。
+- 默认不继承主聊天层级设置（仅 Vertex 显式选择“跟随主 API”时同步层级）。桥接的 `/chat/completions` 请求以 `chatId: null`、`requestOrigin: 'bridge'` 旁路计入当前用户的「按凭证」用量账本，不会混入单个对话的「按对话」账本。调用插件提供的官方兼容参数由上游判断是否支持。
 
 参考：[AI Studio 官方兼容协议](https://ai.google.dev/gemini-api/docs/openai)、[Vertex AI 官方兼容协议](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/start/openai)。
 
@@ -113,17 +113,17 @@ SillyTavern 与 Luker 原生请求管道并未对外暴露 Google 专有的 PayG
   - **原生凭据复用**：直接经由宿主内部凭据上下文获取已配置的 Vertex AI / AI Studio 认证信息，无需二次配置或搬运密钥；
   - **动态标头/参数注入**：在代理转发阶段注入 Google 专用的调度标头或顶层参数；
   - **本地安全回环**：绑定宿主机 `127.0.0.1` 动态端口进行数据流转与参数二次校验；
-  - **对话用量记录**：旁路读取 Google 响应中的 `usageMetadata`，按用户、对话保存用量和当次价格快照，不保存提示词或模型内容；
+  - **对话与凭证用量记录**：旁路读取响应中的用量元数据，按用户保存对话与脱敏凭证维度的用量和当次价格快照，不保存提示词或模型内容；
   - **合并审计日志**：持久化保存当次运行周期的安全排错日志，支持管理员前端在线调取与离线排查。
 
 ---
 
 ## 环境要求
 
-- **宿主程序**：SillyTavern ≥ 1.16.0 或 Luker ≥ 2.7.0（release 分支）
-- **运行环境**：Node.js ≥ 20
-- **前置依赖**：宿主内已配置可用的 Vertex AI（Express 快速密钥模式或 Service Account 服务账号均可）
-- **配套组件**：本插件与 `ST-Vertex-PayGo` 前端扩展均更新至 0.6.0（协议 v2），更新后重启酒馆并刷新前端页面
+- **宿主程序**：SillyTavern ≥ 1.16.0 或 Luker ≥ 2.7.0（兼容 `luker` 与 `@funnycups/luker`，含源码、桌面端与全局 CLI）
+- **运行环境**：Node.js ≥ 20（Luker 桌面端可使用内置运行时）
+- **前置依赖**：宿主内已配置可用的 Vertex AI（Express 快速密钥模式或 Service Account 服务账号均可）或 Google AI Studio
+- **配套组件**：本插件与 `ST-Vertex-PayGo` 前端扩展推荐同步更新至 **0.6.2**（通信协议 **v3**），更新后重启酒馆并刷新前端页面
 
 > 💡 **启动防御机制**：插件启动时会自动对宿主的 `package.json` 与 `src/endpoints/google.js` 进行静态完整性校验。若宿主版本过低或核心路由被第三方破坏，插件将主动终止初始化以防引发未定义崩溃。
 
@@ -131,12 +131,14 @@ SillyTavern 与 Luker 原生请求管道并未对外暴露 Google 专有的 PayG
 
 ## 安装说明
 
+推荐使用前端仓库提供的[一条命令自动安装与更新脚本](https://github.com/mananekoha114/ST-Vertex-PayGo/blob/main/INSTALL.md)。若手动安装（Luker 桌面端与 `@funnycups/luker` 全局 CLI 请将下述 `<宿主根目录>` 替换为对应的 Luker 数据目录）：
+
 1. 彻底关闭 SillyTavern 或 Luker 运行进程。
 2. 将**本项目（后端插件）**放置于宿主根目录下的 `plugins` 文件夹中：
    ```text
    <宿主根目录>/plugins/ST-Vertex-PayGo-Server/
    ```
-3. 将**配套前端扩展**放置于对应的第三方扩展目录下：
+3. 将**配套前端扩展**放置于对应的第三方扩展目录下（Luker 桌面端与全局 CLI 为 `<Luker 数据目录>/extensions/third-party/ST-Vertex-PayGo/`）：
    ```text
    <宿主根目录>/public/scripts/extensions/third-party/ST-Vertex-PayGo/
    ```
@@ -202,15 +204,18 @@ Google AI Studio 的 Standard 与 Flex 模式复用相同的预检机制、鉴�
 - **层级参数**：与官方端点相同。Vertex 的 Flex / Priority 仍要求区域为 `global`，反代需透传 `X-Vertex-AI-*` 请求头；Vertex 上的 Gemini 4 只改写反代基址之后的版本段为 `v1beta1`。
 - **错误处理**：不跟随 3xx 重定向；Gemini 4 通道的上游错误信息会隐去代理密码。
 
-## 对话用量账本
+## 对话与凭证用量账本
 
-`prepare` 协议版本 2 支持可选的 `usageChatId` 和 `usagePrice`。价格以 USD/百万 token 为单位，由前端传入；后端不内置或猜测价格，并为每次请求保存不可变快照。未知价格传 `null`。成功预检会返回独立随机的 `usageId`，它与一次性认证 Ticket 无关。
+`prepare` 协议版本 3 支持可选的 `usageChatId`、`usageOrigin`（`chat | chat-background | background`）和 `usagePrice`。价格以 USD/百万 token 为单位，由前端传入；后端不内置或猜测价格，并为每次请求保存不可变快照。未知价格传 `null`。成功预检会返回独立随机的 `usageId`，它与一次性认证 Ticket 无关。
 
-账本以追加式 JSON Lines 存放在当前 SillyTavern 用户目录的 `vertex-paygo/usage-ledger.jsonl`，不会像运行日志一样在启动时清空，也不会为了写入新记录而重写全部历史。没有 `usageChatId` 的后台请求仍会正常代理，但不会建立无法查询的账本记录，`usageId` 返回 `null`。
+账本以追加式 JSON Lines 存放在当前宿主用户目录的 `vertex-paygo/usage-ledger.jsonl`，不会像运行日志一样在启动时清空，也不会为了写入新记录而重写全部历史。缺少 `usageChatId` 的无对话后台请求与 OpenAI 兼容桥接的 `/chat/completions` 请求同样写入账本（`chatId: null`，分别标记 `requestOrigin: 'background'` 与 `'bridge'`），并附带脱敏后的凭证元数据 `credentialId` / `credentialLabel`（如 `secret:<key>:<id>`、`legacy:<key>`、`proxy:<origin + pathname>`，绝不记录原始密钥、私钥或代理密码），供前端「按凭证」总账本汇总对比而不会混入单对话记录。
 
 **数据恢复点**：插件启动、界面实际更新前及执行恢复前，会为有变化的用量账本和桥接配置保存本机快照，按宿主 `backups.common.numberOfBackups` 保留份数轮换。PayGo 面板中的“恢复数据”可选择当前用户的快照，确认后重启生效；恢复前保留原文件。快照包含当时的桥接开关与访问 key，应按敏感配置保管。它不是持续备份，不重复备份聊天、Google 凭据或日志；Luker 完整 ZIP 选择“设置”可带走快照，导回后再在 PayGo 中选择应用。限制、接口及失败恢复见[数据备份说明](docs/data-backups.md)。
 
-`GET /api/plugins/vertex-paygo/usage?chatId=...&limit=200&cursor=...` 只根据已认证用户自己的目录读取指定对话；`chatId` 本身不是访问凭据。每页默认 200 条、最多 500 条，存在后续页时返回 `nextCursor` 和 `truncated: true`。此外支持 `GET /api/plugins/vertex-paygo/usage?chatId=...&ids=<id1>,<id2>,...` 按 `usageId` 批量直查（最多 50 个 ID，不可与 `cursor`/`limit` 混用），用于单楼费用精确对账。游标固定第一页看到的记录快照，因此翻页期间的新生成不会造成无限翻页。没有真实用户目录的匿名请求不能读取账本。
+`GET /api/plugins/vertex-paygo/usage` 只根据已认证用户自己的目录读取账本（`chatId` 本身不是访问凭据，无真实用户目录的匿名请求无法读取），支持以下查询模式与可选 `from` / `to` 时间范围过滤：
+- `scope=chat`（默认）：`?chatId=...&limit=200&cursor=...&from=...&to=...` 分页读取指定对话（每页默认 200 条、最多 500 条，游标固定首页快照避免翻页漂移），或 `?chatId=...&ids=<id1>,<id2>,...` 按 `usageId` 批量精确直查（单次最多 50 个 ID，不可与分页或时间参数混用）；
+- `scope=credential`：`?scope=credential&credentialId=...&from=...&to=...&limit=200&cursor=...` 按凭证（含未归因记录 `__unassigned__`，省略 `credentialId` 时返回该用户全部记录）分页查询主对话、后台与桥接用量；
+- `scope=catalog`：`?scope=catalog&from=...&to=...` 返回该用户的历史对话目录与脱敏凭证汇总目录。
 
 记录状态为 `pending`、`complete`、`incomplete` 或 `failed`。只有捕获到有效 `usageMetadata` 才会标为 `complete`；缺失用量不会按 0 token 或 0 费用处理。新进程首次访问账本时会立即把上个进程遗留的 `pending` 记录持久化为 `incomplete`。非流响应使用增量 JSON 扫描，只保留顶层 `usageMetadata`；大型模型内容不会进入账本缓冲。单个超限 SSE 事件会被跳过，后续事件仍会继续检查。
 
@@ -273,11 +278,11 @@ Gemini 4（`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-carbon`、`gemini-4
 2. 确认宿主版本是否满足基线要求（SillyTavern ≥ 1.16.0 / Luker ≥ 2.7.0）；
 3. 检查宿主核心文件 `src/endpoints/google.js` 是否存在，或是否被其他侵入式插件修改。
 
-### Q: 启动时报错且没有生成 `st-vertex-paygo.log`？
-**A**: 请检查运行 SillyTavern / Luker 的操作系统用户对宿主根目录是否具备新建与覆写文件的权限。若日志文件无法成功创建，插件会自动终止初始化以防给出不一致的运行状态。
+### Q: 没有生成 `st-vertex-paygo.log`？
+**A**: 插件按 `ST_VERTEX_PAYGO_LOG_DIR` → `ST_VERTEX_PAYGO_DATA_DIR` → `<宿主 dataRoot>/vertex-paygo` → 宿主根目录顺序解析日志位置。若目标目录处于只读文件系统或无写入权限，日志模块会自动降级为禁用并在控制台输出一次提示，不会阻断插件正常启动；如需排查日志，请检查对应目录权限或指定可写的 `ST_VERTEX_PAYGO_LOG_DIR`。
 
 ### Q: 前端显示“协议或传输方式不匹配”？
-**A**: 说明前后端通信契约版本脱节。请确保前端扩展与本后端插件同步更新到最新版本（两端协议主版本号需保持一致为 `2`，传输模式统一为 `loopback-http`）。
+**A**: 说明前后端通信契约版本脱节。请确保前端扩展与本后端插件同步更新到兼容版本（当前两端协议主版本号需保持一致为 `3`，传输模式统一为 `loopback-http`）。
 
 ### Q: Flex 模式下长时间无生成响应？
 **A**: Flex（弹性计费）层级在 Google 服务端遵循空闲排队执行原则。后端插件已针对 Flex 自动放宽上游超时保护至约 31 分钟，这属于官方预期特性，请耐心等待 Google 算力调度返回。
@@ -308,7 +313,7 @@ Gemini 4（`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-carbon`、`gemini-4
 面向第三方扩展与运维部署的完整协议规范见 [docs/protocol-and-extensions.md](docs/protocol-and-extensions.md)，涵盖：
 
 - 运行时目录环境变量（`ST_VERTEX_PAYGO_DATA_DIR`、`ST_VERTEX_PAYGO_LOG_DIR`、`<dataRoot>/vertex-paygo`）、旧配置迁移与只读降级；
-- `protocolVersion: 3` 契约：`/prepare`（含 AI Studio `base_url`、Vertex `us`/`eu` 多地区 REP 路由与 `vertexMultiRegions` 能力声明、取消释放语义）及 `GET /usage`（分页与 `?ids=` 批量直查）；
+- `protocolVersion: 3` 契约：`/prepare`（含 AI Studio `base_url`、Vertex `us`/`eu` 多地区 REP 路由与 `vertexMultiRegions` 能力声明、`usageOrigin` 来源标记、取消释放语义）及 `GET /usage`（`scope=chat | credential | catalog`、`from`/`to` 时间区间与 `?ids=` 批量直查）；
 - Native Gemini 4 签名信封（`st-vertex-paygo-tool:v1:`、`st-vertex-paygo-text:v1:`）与跨路由行为说明；
 - 流式请求响应头发送前（非 2xx JSON）与发送后（SSE `data: {"error": ...}`）的错误边界约定；
 - 前端 `window.STVertexPayGo`（`apiVersion: 1`）公开协作接口及多轮工具接力接入示例。

@@ -1,5 +1,37 @@
 # 更新日志
 
+## 0.6.2 · 2026-12-02 · 多维账本与凭证归因、Vertex 多地区 REP 路由、Gemini 4 边界加固与新版 Luker 兼容
+
+与前端 `v0.6.2` 配套发布，通信协议保持 **v3**。建议与前端同时更新，然后重启宿主并刷新页面。
+
+### 凭证维度归因、桥接 / 无对话记账与多维账本检索
+
+- 在 `src/st-runtime.cjs` 中解析脱敏凭据元数据 `{ credentialId, credentialLabel }`：反向代理规范化为 `proxy:<origin + pathname>`（移除认证信息、查询串、锚点与尾斜杠，绝不记录代理密码）；官方 Google 密钥优先读取 `SecretManager` 槽位生成 `secret:<key>:<id>`（显式 `secret_id` 按实际命中的密钥桶归属），旧版扁平结构回退为 `legacy:<key>`；`credentialLabel` 最长保留 120 个字符，若包含原始密钥或服务账号私钥则强制置为 `null`。
+- `/prepare` 接受可选 `usageOrigin`（`chat | chat-background | background`）；缺少 `usageChatId` 的无对话后台请求同样写入账本（`chatId: null`），记录 `credentialId`、`credentialLabel` 与 `requestOrigin`。
+- OpenAI 兼容桥接的 `/openai/v1/chat/completions` 新增旁路用量捕获（`OpenAIUsageCapture`，不保留正文、不修改转发请求体字节）：Gemini 网关模式捕获原始 `usageMetadata`，官方兼容模式归一化 OpenAI `usage`（`candidatesTokenCount` 扣除 `reasoning_tokens` 避免重复计数），以 `chatId: null`、`requestOrigin: 'bridge'` 写入对应凭证账本。
+- `GET /api/plugins/vertex-paygo/usage` 扩展支持：
+  - `scope=chat`（默认）：支持 `ids=<id1>,<id2>,...` 批量精确直查（单次最多 50 个 ID，`O(k)` 索引）以及 `from` / `to` 时间范围筛选；
+  - `scope=credential`：按可选 `credentialId`（含 `__unassigned__`）与 `from` / `to` 分页查询跨对话、后台与桥接请求；
+  - `scope=catalog`：返回当前用户的历史对话目录与凭证汇总目录；`/health` 新增 `capabilities.credentialUsage: true`。
+
+### Vertex AI us / eu 多地区 REP 端点与 Full 认证校验
+
+- 新增 `src/vertex-regions.cjs`：官方直连时将 `us` 与 `eu` 统一路由到 Google Representative Endpoints `aiplatform.{us|eu}.rep.googleapis.com`（路径保留 `/projects/{project}/locations/{us|eu}/...`），覆盖回环生成代理、上游目标白名单（含 Gemini 4 `v1beta1` 重写）、OpenAI 兼容桥接、Gemini 转换网关及 `/v1beta1/publishers/google/models` 模型发现。
+- 官方直连下的 `us` / `eu` 请求强制要求 **Full（服务账号 JSON）** 认证，Express API Key 模式以 `400 VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH` 明确拦截；携带显式 `secret_id` 时先按宿主密钥库推断真实凭据类型（Flex / Priority 仍优先返回 `409 GLOBAL_REGION_REQUIRED`）。
+- `/prepare` 与 `/health` 新增 `vertexMultiRegions: ['us', 'eu']` 能力声明，供前端识别旧版 v3 服务端并在转发前提示升级。
+
+### Gemini 4 预填充拦截、低推理档抑制与接口加固
+
+- 原生 Gemini 4 通道仅在显式续写请求（`type === 'continue'` 或 `continue_prefill`）遇到末尾 `model` 轮次时追加续写指令；普通生成请求若以 `model` 轮次结尾（非 `single` 单用户消息后处理），直接返回 `400 GEMINI4_PREFILL_UNSUPPORTED`，不再静默改写为英文续写提示。
+- 当 `reasoning_effort` 为 `off`、`none`、`min` 或 `minimal` 时，保持 `thinkingLevel: 'LOW'` 并强制设置 `thinkingConfig.includeThoughts: false`，抑制多余的原生思考摘要。
+- 转发前剥离工具声明中的 OpenAI `tool.function.strict` 字段；非流式响应补齐标准化的 `choices[0].finish_reason` 与顶层 `usage` 摘要；完整协议说明见新增的 [docs/protocol-and-extensions.md](docs/protocol-and-extensions.md)。
+
+### 运行时目录解耦与 Luker 新版兼容
+
+- 新增 `src/runtime-paths.cjs`，使运行日志 `st-vertex-paygo.log` 与桥接端口文件 `st-vertex-paygo-bridge.json` 解耦 `process.cwd()`：按 `ST_VERTEX_PAYGO_LOG_DIR` / `ST_VERTEX_PAYGO_DATA_DIR` → `<宿主 dataRoot>/vertex-paygo` → 宿主根目录顺序解析，内置符号链接防护、旧根目录配置自动迁移，并在只读文件系统下降级而不阻断启动。
+- 兼容 Luker 的 `makersuite` 自定义 `base_url` 配置。
+- 识别新版作用域包名 `@funnycups/luker`（与 `luker` 同样优先通过 `src/storage/index.js` 存储仓读取已保存设置），并在面板内更新器（`src/updater/locations.cjs`）中支持 Luker 桌面端与全局 CLI 的解耦工作区目录及安全边界校验（见 [docs/in-app-updates.md](docs/in-app-updates.md)）。
+
 ## 0.6.1 · 2026-11-18 · Carbon / Hydrogen / Neon、宿主反向代理与 Vertex OAuth
 
 与前端 `v0.6.1` 配套发布，协议升级为 **v3**，包含下方 0.6.1-pre1 的全部修复。

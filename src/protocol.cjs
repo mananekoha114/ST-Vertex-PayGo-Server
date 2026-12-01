@@ -14,7 +14,7 @@ const { isVertexMultiRegion } = require('./vertex-regions.cjs');
 
 const PROTOCOL_VERSION = 3;
 const PLUGIN_ID = 'vertex-paygo';
-const PLUGIN_VERSION = '0.6.1';
+const PLUGIN_VERSION = '0.6.2';
 const COMPATIBLE_ST_RANGE = '>=1.16.0';
 const TIERS = Object.freeze(['standard', 'flex', 'priority']);
 const AUTH_MODES = Object.freeze(['express', 'full']);
