@@ -1,5 +1,30 @@
 # 更新日志
 
+## 0.6.3 · 2026-12-19 · Gemini Helium、cache_control、us/eu Priority 支持与 Luker Base URL 完整兼容
+
+与前端 `v0.6.3` 配套正式发布，通信协议保持 **v3**。请与前端同时更新，然后重启宿主并刷新页面。
+
+### Gemini Helium 与 `gemini-4-helium`
+
+- 将 `gemini-helium` 与原样透传别名 `gemini-4-helium` 加入共享 Gemini 4 名单（`src/gemini4-models.cjs`），覆盖原生生成接口、续传传输、Vertex `v1beta1` 重写与 OpenAI 兼容桥接。
+- 支持 Helium 5 档推理强度（最低档映射 `MINIMAL` 并保持 `includeThoughts: false`，最高档映射 `XHIGH`）。
+
+### `cache_control` 关闭缓存写入与缓存写入用量捕获
+
+- `/prepare` 协议新增可选 `cacheControl`（`default | off`），`/health` 与 `/prepare` 新增 `supportsCacheControl` / `supportsCacheWritePricing` 能力声明，`/prepare` 校验并接受扩展 `usagePrice` 缓存写入定价字段。
+- 当 `cacheControl === "off"` 且目标为 Gemini 4 / Helium 模型时，在回环代理、Gemini 4 续传全跳数及 OpenAI 兼容桥接（`extra_body.google.cache_control`）中统一注入顶层 `"cache_control": { "mode": "off" }`，并记入用量账本；旧版 Gemini 3 / 2.5 模型不注入。
+- `usage-capture.cjs` 扩展捕获 `cacheWriteTokenCount` 及常见上游写入 token 别名（含 OpenAI 兼容输出中的 `prompt_tokens_details`）。
+
+### Vertex AI `us` / `eu` 多地区 Priority PayGo
+
+- 在 `src/vertex-regions.cjs`、`src/protocol.cjs` 与 `src/bridge-tier.cjs` 中开放 Vertex AI **Priority PayGo** 对 `us` 与 `eu` 多地区端点的支持（含 OpenAI 兼容桥接，官方直连仍要求 Full 服务账号认证并路由至 `aiplatform.{us|eu}.rep.googleapis.com`）；Flex 仍仅限 `global`，单区域端点仍拒绝 Priority。
+- `/health` 与 `/prepare` 新增 `vertexPriorityMultiRegions: ['us', 'eu']` 能力声明。
+
+### Luker Base URL 归一化与 Vertex AI `base_url` 兼容修复
+
+- 在 `src/upstream-proxy.cjs` 与 `src/target-policy.cjs` 中对齐 Luker `normalizeProviderBaseUrl` 规则，兼容末尾带 `/v1`、`/v1beta`、`/v1beta1`、`/v1alpha`、`/v2`、`/chat/completions` 或模型端点后缀的 `base_url` / `reverse_proxy`，并在票据内锁定唯一命中的 `effectiveReverseProxy`（严格保持同源限制且兼容原版 SillyTavern 原样拼接）。
+- `protocol.cjs`、`st-runtime.cjs` 与 `target-policy.cjs` 全面支持 **Vertex AI** `base_url`（复用 Express Key、Full Service Account OAuth 带 `/projects/{project}/locations/{region}/...` 路径、或免密反代），并允许 AI Studio / Vertex AI 免密 `base_url`（保留显式 `secret_id` 缺失与官方端点无鉴权头拦截）；补齐 `proxyCredential` 对 Vertex `x-goog-api-key` 的报错脱敏。
+
 ## 0.6.2 · 2026-12-02 · 多维账本与凭证归因、Vertex 多地区 REP 路由、Gemini 4 边界加固与新版 Luker 兼容
 
 与前端 `v0.6.2` 配套发布，通信协议保持 **v3**。建议与前端同时更新，然后重启宿主并刷新页面。

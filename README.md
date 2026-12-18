@@ -11,7 +11,7 @@
 
 ## Google OpenAI 兼容桥接
 
-当前配套版本为 **v0.6.2（2026-12-02）**，通信协议为 **v3**。AI Studio 与 Vertex AI 原生通道均支持宿主 API 设置中的反向代理地址与代理密码，覆盖各服务层级、流式与非流式以及 Gemini 4。支持 HTTP / HTTPS 和路径前缀（如 `https://proxy.example/gemini`），由宿主追加 API 版本与模型路径；代理启用时按宿主逻辑处理凭据。独立 OpenAI 兼容桥接仍使用下述官方端点。
+当前配套版本为 **v0.6.3（2026-12-19）**，通信协议为 **v3**。AI Studio 与 Vertex AI 原生通道均支持宿主 API 设置中的反向代理地址与 Luker「API 接入点 → Base URL」（兼容末尾 `/v1` / `/v1beta` / `/v1beta1` 等后缀归一化及免密反代），覆盖各服务层级、流式与非流式以及 Gemini 4 / Gemini Helium。支持 HTTP / HTTPS 和路径前缀（如 `https://proxy.example/gemini`），由宿主追加 API 版本与模型路径；代理启用时按宿主逻辑处理凭据。独立 OpenAI 兼容桥接仍使用下述官方端点（支持在 `global`、`us`、`eu` 上使用 Priority）。
 
 0.5.0（2026-10-14）提供可选的本机 OpenAI 兼容入口，需配套 0.5.0 前端管理；仅支持 **SillyTavern / Luker，TauriTavern 不支持桥接**。从旧版本升级后，桥接首次仍需用户手动启用；成功启用后会保存设置，并在后续宿主启动时自动恢复。没有保存配置的用户默认关闭。
 
@@ -123,7 +123,7 @@ SillyTavern 与 Luker 原生请求管道并未对外暴露 Google 专有的 PayG
 - **宿主程序**：SillyTavern ≥ 1.16.0 或 Luker ≥ 2.7.0（兼容 `luker` 与 `@funnycups/luker`，含源码、桌面端与全局 CLI）
 - **运行环境**：Node.js ≥ 20（Luker 桌面端可使用内置运行时）
 - **前置依赖**：宿主内已配置可用的 Vertex AI（Express 快速密钥模式或 Service Account 服务账号均可）或 Google AI Studio
-- **配套组件**：本插件与 `ST-Vertex-PayGo` 前端扩展推荐同步更新至 **0.6.2**（通信协议 **v3**），更新后重启酒馆并刷新前端页面
+- **配套组件**：本插件与 `ST-Vertex-PayGo` 前端扩展推荐同步更新至 **0.6.3**（通信协议 **v3**），更新后重启酒馆并刷新前端页面
 
 > 💡 **启动防御机制**：插件启动时会自动对宿主的 `package.json` 与 `src/endpoints/google.js` 进行静态完整性校验。若宿主版本过低或核心路由被第三方破坏，插件将主动终止初始化以防引发未定义崩溃。
 
