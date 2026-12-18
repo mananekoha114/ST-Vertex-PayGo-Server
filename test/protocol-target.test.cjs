@@ -115,12 +115,21 @@ test('multi-region us and eu require REP hostnames, project/location paths, and 
         assert.equal(validatePreparePayload(validBody({
             tier: 'standard', vertexai_region: region, vertexai_auth_mode: 'express', reverse_proxy: 'https://proxy.example',
         })).reverseProxy, 'https://proxy.example');
+        assert.equal(validatePreparePayload(validBody({ tier: 'priority', vertexai_region: region, vertexai_auth_mode: 'full' })).region, region);
         assert.throws(
             () => validatePreparePayload(validBody({ tier: 'standard', vertexai_region: region, vertexai_auth_mode: 'express' })),
             { status: 400, code: 'VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH', details: { authMode: 'express', region } },
         );
         assert.throws(
             () => validatePreparePayload(validBody({ tier: 'priority', vertexai_region: region, vertexai_auth_mode: 'express' })),
+            { status: 400, code: 'VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH', details: { authMode: 'express', region } },
+        );
+        assert.throws(
+            () => validatePreparePayload(validBody({ tier: 'flex', vertexai_region: region, vertexai_auth_mode: 'full' })),
+            { status: 409, code: 'GLOBAL_REGION_REQUIRED' },
+        );
+        assert.throws(
+            () => validatePreparePayload(validBody({ tier: 'priority', vertexai_region: 'us-central1', vertexai_auth_mode: 'full' })),
             { status: 409, code: 'GLOBAL_REGION_REQUIRED' },
         );
 

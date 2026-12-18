@@ -15,6 +15,16 @@ function isVertexMultiRegion(region) {
     return typeof region === 'string' && MULTI_REGION_SET.has(region);
 }
 
+function isVertexPriorityRegion(region) {
+    return region === 'global' || isVertexMultiRegion(region);
+}
+
+function isVertexTierRegionAllowed(tier, region) {
+    if (tier === 'flex') return region === 'global';
+    if (tier === 'priority') return isVertexPriorityRegion(region);
+    return true;
+}
+
 function vertexApiHost(region) {
     if (region === 'global') return 'aiplatform.googleapis.com';
     if (isVertexMultiRegion(region)) return `aiplatform.${region}.rep.googleapis.com`;
@@ -24,5 +34,7 @@ function vertexApiHost(region) {
 module.exports = {
     VERTEX_MULTI_REGIONS,
     isVertexMultiRegion,
+    isVertexPriorityRegion,
+    isVertexTierRegionAllowed,
     vertexApiHost,
 };

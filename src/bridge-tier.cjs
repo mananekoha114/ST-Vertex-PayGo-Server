@@ -6,6 +6,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { PluginError } = require('./errors.cjs');
+const { isVertexPriorityRegion } = require('./vertex-regions.cjs');
 
 const MAX_SETTINGS_BYTES = 8 * 1024 * 1024;
 const DEFAULT_POLICY = Object.freeze({ mode: 'openai', tierSource: 'independent', tier: 'standard' });
@@ -22,7 +23,8 @@ function validateBridgePolicy(body, previous, connection) {
 }
 function validateEffectiveTier(policy, connection, tier) {
     if (policy.mode === 'openai' && tier === 'flex') throw new PluginError(400, 'BRIDGE_OPENAI_FLEX_UNSUPPORTED', 'Vertex Flex requires the Gemini gateway mode.');
-    if (tier !== 'standard' && connection.region !== 'global') throw new PluginError(400, 'BRIDGE_TIER_REQUIRES_GLOBAL', 'Vertex Flex and Priority require the bound connection region to be global. Update the connection explicitly.');
+    if (tier === 'flex' && connection.region !== 'global') throw new PluginError(400, 'BRIDGE_TIER_REQUIRES_GLOBAL', 'Vertex Flex requires the bound connection region to be global. Update the connection explicitly.');
+    if (tier === 'priority' && !isVertexPriorityRegion(connection.region)) throw new PluginError(400, 'BRIDGE_TIER_REQUIRES_GLOBAL', 'Vertex Priority requires the bound connection region to be global, us, or eu. Update the connection explicitly.');
 }
 async function readSavedTier(bridgeState, stRuntime) {
     let handle;
