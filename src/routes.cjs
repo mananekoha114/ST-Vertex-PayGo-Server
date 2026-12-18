@@ -48,6 +48,7 @@ function registerRoutes(router, dependencies) {
                 credentialUsage: true,
                 nativeGemini4: Boolean(dependencies.loopbackTransport),
                 vertexMultiRegions: [...VERTEX_MULTI_REGIONS],
+                vertexPriorityMultiRegions: [...VERTEX_MULTI_REGIONS],
                 cacheControl: true,
                 cacheWritePricing: true,
                 dataBackups: Boolean(dependencies.dataBackups),

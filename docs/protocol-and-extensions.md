@@ -39,7 +39,7 @@ Issues a single-use, 5-minute loopback proxy ticket bound to the authenticated h
 - Required core fields: `protocolVersion` (`3`), `chat_completion_source` (`"vertexai" | "makersuite"`), `model`, `stream`, `tier` (`"standard" | "flex" | "priority"`), `paygoOnly` (`boolean`, Vertex AI only).
 - Vertex AI fields (when `chat_completion_source === "vertexai"`): `vertexai_auth_mode`, `vertexai_region`, `vertexai_express_project_id`.
   - **Upstream endpoint routing**: `global` targets `https://aiplatform.googleapis.com`; multi-regions `us` and `eu` target Google's Representative Endpoints `https://aiplatform.{us|eu}.rep.googleapis.com` with `/projects/{project}/locations/{us|eu}/...` (`v1`, rewritten to `v1beta1` for Gemini 4); single regions target `https://{region}-aiplatform.googleapis.com`.
-  - **Multi-region authentication policy**: Official (`!reverse_proxy && !base_url`) `us` and `eu` endpoints require Full service-account authentication (`vertexai_auth_mode === "full"`). Express API-key requests on `us` / `eu` are rejected with `400 VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH` (`details: { authMode: "express", region }`); when an explicit `secret_id` is supplied (e.g., Connection Manager profiles that omit `vertexai_auth_mode`), the server inspects the host secret bucket first and allows service-account credentials while rejecting Express keys. Flex and Priority still fail first with `409 GLOBAL_REGION_REQUIRED` on any non-`global` region.
+  - **Multi-region authentication & tier policy**: Official (`!reverse_proxy && !base_url`) `us` and `eu` endpoints require Full service-account authentication (`vertexai_auth_mode === "full"`). Express API-key requests on `us` / `eu` are rejected with `400 VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH` (`details: { authMode: "express", region }`); when an explicit `secret_id` is supplied (e.g., Connection Manager profiles that omit `vertexai_auth_mode`), the server inspects the host secret bucket first and allows service-account credentials while rejecting Express keys. **Flex** requires `global` (`409 GLOBAL_REGION_REQUIRED` on any other region); **Priority** supports `global`, `us`, and `eu` (`409 GLOBAL_REGION_REQUIRED` on single regions such as `us-central1`).
 - Optional host credential selector: `secret_id`.
 - Optional upstream routing overrides:
   - `reverse_proxy` (+ `proxy_password`): Standard SillyTavern reverse-proxy mode. Credentials come from `proxy_password` (or host proxy behavior) rather than Google official secrets.
@@ -60,6 +60,7 @@ Issues a single-use, 5-minute loopback proxy ticket bound to the authenticated h
   "nativeGemini4": true,
   "nativeGemini4Models": ["gemini-helium", "gemini-4-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon", "gemini-4-argon-cyber-permissive"],
   "vertexMultiRegions": ["us", "eu"],
+  "vertexPriorityMultiRegions": ["us", "eu"],
   "supportsCacheControl": true,
   "supportsCacheWritePricing": true,
   "nativeGeminiApiVersion": "v1beta"

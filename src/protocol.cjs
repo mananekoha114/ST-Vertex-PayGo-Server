@@ -10,7 +10,7 @@
 
 const { PluginError } = require('./errors.cjs');
 const { isProxyModel, validateReverseProxy } = require('./upstream-proxy.cjs');
-const { isVertexMultiRegion } = require('./vertex-regions.cjs');
+const { isVertexMultiRegion, isVertexPriorityRegion } = require('./vertex-regions.cjs');
 
 const PROTOCOL_VERSION = 3;
 const PLUGIN_ID = 'vertex-paygo';
@@ -278,8 +278,11 @@ function validatePreparePayload(body) {
     if (source === 'makersuite' && (tier === 'priority' || body.paygoOnly)) {
         throw new PluginError(400, 'AI_STUDIO_TIER_UNSUPPORTED', 'Google AI Studio supports Standard and Flex without Vertex PayGo-only in this plugin.');
     }
-    if (source === 'vertexai' && (tier === 'flex' || tier === 'priority') && region !== 'global') {
-        throw new PluginError(409, 'GLOBAL_REGION_REQUIRED', 'Flex and Priority require the global Vertex AI region.');
+    if (source === 'vertexai' && tier === 'flex' && region !== 'global') {
+        throw new PluginError(409, 'GLOBAL_REGION_REQUIRED', 'Flex requires the global Vertex AI region.');
+    }
+    if (source === 'vertexai' && tier === 'priority' && !isVertexPriorityRegion(region)) {
+        throw new PluginError(409, 'GLOBAL_REGION_REQUIRED', 'Priority requires the global, us, or eu Vertex AI region.');
     }
     let expressProjectId;
     if (source === 'vertexai' && body.vertexai_express_project_id !== undefined && body.vertexai_express_project_id !== '') {

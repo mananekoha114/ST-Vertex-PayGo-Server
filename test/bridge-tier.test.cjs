@@ -12,6 +12,7 @@ const { PassThrough } = require('node:stream');
 const { createOpenAIBridge } = require('../src/openai-bridge.cjs');
 const { createLoopbackTransport } = require('../src/loopback-server.cjs');
 const { MAX_SETTINGS_BYTES, effectiveBridgeTier } = require('../src/bridge-tier.cjs');
+const { vertexApiHost } = require('../src/vertex-regions.cjs');
 const vertex = { source: 'vertexai', model: 'gemini-future-pro', region: 'global', authMode: 'full', secretId: 'bound-key' };
 const studio = { source: 'makersuite', model: 'gemini-future-pro' };
 function manager() { return { code: 200, set() {}, status(code) { this.code = code; return this; }, json(value) { this.body = value; } }; }
@@ -21,7 +22,7 @@ async function fixture(t, { reply, timeoutMs, logs, readSavedSettings, ownerHand
     const bridge = createOpenAIBridge({ timeoutMs, bridgeLogStore: logs ? { append(_d, entry) { records.push(entry); } } : undefined,
         stRuntime: { ...(readSavedSettings ? { readSavedSettings } : {}), resolveOpenAIConnection(_r, connection) { return { connection }; }, async getOpenAIConfig(_r, connection, authenticate) {
             if (authenticate) authCalls++;
-            return { target: connection.source === 'makersuite' ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions' : `https://aiplatform.googleapis.com/v1/projects/demo-project/locations/${connection.region}/endpoints/openapi/chat/completions`, headers: { Authorization: 'Bearer bound-credential' } };
+            return { target: connection.source === 'makersuite' ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions' : `https://${vertexApiHost(connection.region)}/v1/projects/demo-project/locations/${connection.region}/endpoints/openapi/chat/completions`, headers: { Authorization: 'Bearer bound-credential' } };
         } }, upstreamRequest(target, options, callback) {
             const request = new PassThrough(); const chunks = [];
             request.on('data', chunk => chunks.push(chunk));
@@ -171,4 +172,25 @@ test('repository follow enforces the same settings byte bound as file follow', a
     const state = (await f.update({ enabled: true, connection: vertex, mode: 'gemini', tierSource: 'follow' })).body;
     assert.equal(state.effectiveTier, null);
     const response = await f.send(state.apiKey); assert.equal(response.status, 409); await response.text(); assert.equal(f.calls.length, 0);
+});
+test('OpenAI bridge allows Priority on Vertex us/eu multi-regions while still restricting Flex to global and Priority off single regions', async t => {
+    const f = await fixture(t);
+    for (const region of ['us', 'eu']) {
+        const multiRegionConn = { ...vertex, region };
+        const priorityRes = await f.update({ enabled: true, connection: multiRegionConn, mode: 'gemini', tierSource: 'independent', tier: 'priority' });
+        assert.equal(priorityRes.code, 200, JSON.stringify(priorityRes.body));
+        assert.equal(priorityRes.body.effectiveTier, 'priority');
+        const reply = await f.send(priorityRes.body.apiKey);
+        assert.equal(reply.status, 200);
+        await reply.text();
+        assert.equal(f.calls.at(-1).target.hostname, `aiplatform.${region}.rep.googleapis.com`);
+        assert.equal(f.calls.at(-1).options.headers['X-Vertex-AI-LLM-Shared-Request-Type'], 'priority');
+
+        const flexRes = await f.update({ enabled: true, connection: multiRegionConn, mode: 'gemini', tierSource: 'independent', tier: 'flex' });
+        assert.equal(flexRes.code, 400);
+        assert.equal(flexRes.body.code, 'BRIDGE_TIER_REQUIRES_GLOBAL');
+    }
+    const singleRegionRes = await f.update({ enabled: true, connection: { ...vertex, region: 'us-central1' }, mode: 'gemini', tierSource: 'independent', tier: 'priority' });
+    assert.equal(singleRegionRes.code, 400);
+    assert.equal(singleRegionRes.body.code, 'BRIDGE_TIER_REQUIRES_GLOBAL');
 });

@@ -183,6 +183,7 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
                 nativeGemini4: true,
                 nativeGemini4Models: [...GEMINI4_MODELS],
                 vertexMultiRegions: [...VERTEX_MULTI_REGIONS],
+                vertexPriorityMultiRegions: [...VERTEX_MULTI_REGIONS],
                 supportsCacheControl: true,
                 supportsCacheWritePricing: true,
                 // A prepared Vertex target is always v1, with or without a proxy
