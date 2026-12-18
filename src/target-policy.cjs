@@ -10,7 +10,7 @@
 
 const { PluginError } = require('./errors.cjs');
 const { isGemini4Model } = require('./gemini4-models.cjs');
-const { encodedModelSegment } = require('./upstream-proxy.cjs');
+const { encodedModelSegment, resolveGoogleProxyBaseCandidates } = require('./upstream-proxy.cjs');
 const { isVertexMultiRegion, vertexApiHost } = require('./vertex-regions.cjs');
 
 const ALLOWED_GOOGLE_HEADERS = new Set(['content-type', 'authorization', 'x-goog-api-key']);
@@ -24,7 +24,7 @@ function vertexResourcePattern(region) {
     return isVertexMultiRegion(region) ? resource : `(?:${resource})?`;
 }
 
-function parseAndValidateGoogleTarget(rawUrl, { model, region, stream, source = 'vertexai', reverseProxy }, prepared) {
+function parseAndValidateGoogleTarget(rawUrl, { model, region, stream, source = 'vertexai', reverseProxy, allowVertexResource = false }, prepared) {
     let target;
     try {
         target = new URL(rawUrl);
@@ -49,12 +49,16 @@ function parseAndValidateGoogleTarget(rawUrl, { model, region, stream, source = 
     const endpoint = stream ? 'streamGenerateContent' : 'generateContent';
     const prefix = proxyBase ? escapeRegularExpression(proxyBase.pathname.replace(/\/+$/u, '')) : '';
     const modelSegment = escapeRegularExpression(encodedModelSegment(model));
-    // Gemini 4 on Vertex is sent to v1beta1 after the ticket was prepared, and
-    // SillyTavern sends a Vertex proxy request without project or location.
+    // Gemini 4 on Vertex is sent to v1beta1 after the ticket was prepared.
+    // Legacy reverse proxies omit project/location while custom base_url proxies
+    // may carry the full Vertex project/location path segment.
     const vertexVersion = isGemini4Model(model) && prepared ? 'v1(?:beta1)?' : 'v1';
+    const vertexProxyResource = !aiStudio && allowVertexResource
+        ? `(?:projects/[a-z0-9][a-z0-9-]{0,62}/locations/${escapeRegularExpression(region)}/)?`
+        : '';
     const expectedPath = aiStudio
         ? new RegExp(`^${prefix}/v1(?:beta|alpha)?/models/${modelSegment}:${endpoint}$`, 'u')
-        : new RegExp(`^${prefix}/${vertexVersion}/${proxyBase ? '' : vertexResourcePattern(region)}publishers/google/models/${modelSegment}:${endpoint}$`, 'u');
+        : new RegExp(`^${prefix}/${vertexVersion}/${proxyBase ? vertexProxyResource : vertexResourcePattern(region)}publishers/google/models/${modelSegment}:${endpoint}$`, 'u');
 
     if (
         (proxyBase ? target.origin !== proxyBase.origin : target.protocol !== 'https:' || target.hostname !== expectedHost || target.port !== '')
@@ -78,12 +82,29 @@ function parseAndValidateGoogleTarget(rawUrl, { model, region, stream, source = 
     return target;
 }
 
-function prepareGoogleTarget(rawUrl, config) {
-    const target = parseAndValidateGoogleTarget(rawUrl, config, false);
-    if (config.stream) {
-        target.searchParams.set('alt', 'sse');
+function resolvePreparedGoogleTarget(rawUrl, config) {
+    const candidates = config.reverseProxy ? resolveGoogleProxyBaseCandidates(config.reverseProxy) : [undefined];
+    let lastError;
+    for (const candidate of candidates) {
+        try {
+            const candidateConfig = candidate ? { ...config, reverseProxy: candidate } : config;
+            const target = parseAndValidateGoogleTarget(rawUrl, candidateConfig, false);
+            if (config.stream) {
+                target.searchParams.set('alt', 'sse');
+            }
+            return {
+                targetUrl: target.toString(),
+                effectiveReverseProxy: candidate,
+            };
+        } catch (error) {
+            lastError = error;
+        }
     }
-    return target.toString();
+    throw lastError;
+}
+
+function prepareGoogleTarget(rawUrl, config) {
+    return resolvePreparedGoogleTarget(rawUrl, config).targetUrl;
 }
 
 function validatePreparedGoogleTarget(rawUrl, config) {
@@ -119,5 +140,6 @@ function prepareGoogleHeaders(configHeaders, payGoHeaders, { allowUnauthenticate
 module.exports = {
     prepareGoogleHeaders,
     prepareGoogleTarget,
+    resolvePreparedGoogleTarget,
     validatePreparedGoogleTarget,
 };

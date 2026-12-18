@@ -470,8 +470,9 @@ test('prepare forwards makersuite base_url while requiring authenticated credent
         const unauthHandler = createPrepareHandler({
             stRuntime: {
                 async getGoogleApiConfig(request, model, endpoint) {
+                    const base = request.body.base_url || 'https://generativelanguage.googleapis.com';
                     return {
-                        url: `${request.body.base_url}/v1beta/models/${model}:${endpoint}`,
+                        url: `${base}/v1beta/models/${model}:${endpoint}`,
                         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': '' },
                     };
                 },
@@ -479,7 +480,8 @@ test('prepare forwards makersuite base_url while requiring authenticated credent
             ticketStore,
             loopbackTransport: { baseUrl: 'http://127.0.0.1:54321' },
         });
-        const unauthRes = makeResponse();
+        // Keyless Luker base_url is allowed (empty x-goog-api-key stripped safely).
+        const keylessBaseRes = makeResponse();
         await unauthHandler({
             body: makeBody({
                 chat_completion_source: 'makersuite',
@@ -487,6 +489,18 @@ test('prepare forwards makersuite base_url while requiring authenticated credent
                 paygoOnly: false,
                 stream: false,
                 base_url: 'https://custom.example/api',
+            }),
+            user: { directories: { root: 'test-user' } },
+        }, keylessBaseRes);
+        assert.equal(keylessBaseRes.statusCode, 200);
+        // Official endpoint without reverse_proxy/base_url still rejects empty auth headers.
+        const unauthRes = makeResponse();
+        await unauthHandler({
+            body: makeBody({
+                chat_completion_source: 'makersuite',
+                tier: 'standard',
+                paygoOnly: false,
+                stream: false,
             }),
             user: { directories: { root: 'test-user' } },
         }, unauthRes);
