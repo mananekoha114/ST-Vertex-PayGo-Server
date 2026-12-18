@@ -67,6 +67,55 @@ function encodedModelSegment(model) {
     return new URL(`http://model.invalid/${model}`).pathname.slice(1);
 }
 
+const ENDPOINT_SUFFIXES = [
+    '/chat/completions',
+    '/completions',
+    '/messages',
+    '/responses',
+    '/chat',
+    '/api/embeddings/compute',
+    '/embedding/text',
+    '/embeddings',
+    '/api/embed',
+    '/embed',
+    '/rerank',
+    '/models',
+];
+// Matches Google model endpoints (/models/{model}:{method}) and Vertex publisher
+// forms (/[projects/{p}/locations/{l}/]publishers/{pub}/models/{model}:{method}).
+const GOOGLE_MODEL_ENDPOINT_RE = /\/(?:(?:projects\/[^/]+\/locations\/[^/]+\/)?publishers\/[^/]+\/)?models\/[^/]+:(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents|predict)$/u;
+const GOOGLE_VERSION_SUFFIX_RE = /\/v\d+(?:(?:beta|alpha)\d*)?$/u;
+
+function stripEndpointSuffix(pathname) {
+    for (const suffix of ENDPOINT_SUFFIXES) {
+        if (pathname.endsWith(suffix)) {
+            return pathname.slice(0, -suffix.length).replace(/\/+$/u, '');
+        }
+    }
+    return pathname;
+}
+
+// Mirrors Luker's normalizeProviderBaseUrl for Google sources: strip documented
+// endpoint suffixes, full Google/Vertex model endpoints, and trailing version
+// segments (/v1, /v1beta, /v1beta1, /v1alpha, /v2) while keeping origin intact.
+function normalizeGoogleProxyBase(rawUrl) {
+    const url = new URL(rawUrl);
+    let pathname = url.pathname.replace(/\/+$/u, '');
+    pathname = stripEndpointSuffix(pathname);
+    pathname = pathname.replace(GOOGLE_MODEL_ENDPOINT_RE, '');
+    pathname = pathname.replace(GOOGLE_VERSION_SUFFIX_RE, '');
+    pathname = pathname.replace(/\/+$/u, '');
+    url.pathname = pathname || '/';
+    return url.toString().replace(/\/+$/u, '');
+}
+
+function resolveGoogleProxyBaseCandidates(rawUrl) {
+    if (!rawUrl) return [];
+    const exact = new URL(rawUrl).toString().replace(/\/+$/u, '');
+    const normalized = normalizeGoogleProxyBase(exact);
+    return normalized !== exact ? [exact, normalized] : [exact];
+}
+
 function proxyPathPrefix(reverseProxy) {
     return reverseProxy ? new URL(reverseProxy).pathname.replace(/\/+$/u, '') : '';
 }
@@ -125,9 +174,17 @@ function buildUpstreamRequest(target, ticketData, incomingHeaders = {}) {
 function proxyCredential(ticketData) {
     if (!ticketData?.reverseProxy) return '';
     if (ticketData.source === 'makersuite') return typeof ticketData.proxyKey === 'string' ? ticketData.proxyKey : '';
-    const authorization = Object.entries(ticketData.headers || {})
-        .find(([name]) => name.toLowerCase() === 'authorization')?.[1];
-    return typeof authorization === 'string' && authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+    let apiKey = '';
+    for (const [name, value] of Object.entries(ticketData.headers || {})) {
+        const lower = name.toLowerCase();
+        if (lower === 'authorization' && typeof value === 'string' && value.startsWith('Bearer ')) {
+            return value.slice(7);
+        }
+        if (lower === 'x-goog-api-key' && typeof value === 'string' && value) {
+            apiKey = value;
+        }
+    }
+    return apiKey;
 }
 
 // A proxy may echo its credential, or the URL carrying it, in an error message.
@@ -147,8 +204,10 @@ module.exports = {
     buildUpstreamRequest,
     encodedModelSegment,
     isProxyModel,
+    normalizeGoogleProxyBase,
     proxyPathPrefix,
     redactProxySecret,
+    resolveGoogleProxyBaseCandidates,
     takeProxyKey,
     toVertexBetaTarget,
     validateReverseProxy,

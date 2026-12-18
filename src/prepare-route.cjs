@@ -13,7 +13,7 @@ const { createHash } = require('node:crypto');
 const { sendExpressError, PluginError } = require('./errors.cjs');
 const { describeError } = require('./log-store.cjs');
 const { PLUGIN_ID, PROTOCOL_VERSION, validatePreparePayload } = require('./protocol.cjs');
-const { prepareGoogleHeaders, prepareGoogleTarget } = require('./target-policy.cjs');
+const { prepareGoogleHeaders, resolvePreparedGoogleTarget } = require('./target-policy.cjs');
 const { takeProxyKey } = require('./upstream-proxy.cjs');
 const { GEMINI4_MODELS, supportsCacheControlModel } = require('./gemini4-models.cjs');
 const { VERTEX_MULTI_REGIONS } = require('./vertex-regions.cjs');
@@ -113,16 +113,18 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
             }
 
             const upstreamBase = config.reverseProxy ?? config.baseUrl;
-            const targetUrl = prepareGoogleTarget(
+            const allowVertexResource = Boolean(config.baseUrl && config.source === 'vertexai');
+            const { targetUrl, effectiveReverseProxy } = resolvePreparedGoogleTarget(
                 googleConfig.url,
-                upstreamBase ? { ...config, reverseProxy: upstreamBase } : config,
+                upstreamBase ? { ...config, reverseProxy: upstreamBase, allowVertexResource } : config,
             );
+            const resolvedUpstreamBase = effectiveReverseProxy ?? upstreamBase;
             const preparedHeaders = prepareGoogleHeaders(googleConfig.headers, buildPayGoHeaders(config), {
-                allowUnauthenticated: Boolean(config.reverseProxy),
+                allowUnauthenticated: Boolean(resolvedUpstreamBase),
             });
             // The host returns a Studio proxy credential as a header; the proxy
             // receives it as ?key= like SillyTavern's own chat request.
-            const { headers, proxyKey } = upstreamBase && config.source === 'makersuite'
+            const { headers, proxyKey } = resolvedUpstreamBase && config.source === 'makersuite'
                 ? takeProxyKey(preparedHeaders) : { headers: preparedHeaders };
             if (request.aborted || response.destroyed) {
                 logStore?.server('warn', 'prepare_client_disconnected', prepareLogContext(config, startedAt));
@@ -154,7 +156,8 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
                 targetUrl,
                 headers,
                 source: config.source,
-                ...(upstreamBase ? { reverseProxy: upstreamBase } : {}),
+                ...(resolvedUpstreamBase ? { reverseProxy: resolvedUpstreamBase } : {}),
+                ...(allowVertexResource ? { allowVertexResource: true } : {}),
                 ...(proxyKey !== undefined ? { proxyKey } : {}),
                 ...(typeof googleConfig.oauthCacheKey === 'string' && googleConfig.oauthCacheKey
                     ? { oauthCacheKey: googleConfig.oauthCacheKey }

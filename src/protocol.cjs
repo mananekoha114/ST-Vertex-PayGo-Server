@@ -251,9 +251,6 @@ function validatePreparePayload(body) {
     const upstreamProxy = validateReverseProxy(body);
     let baseUrl;
     if (body.base_url !== undefined && body.base_url !== '') {
-        if (source !== 'makersuite') {
-            throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Custom base_url is only supported for Google AI Studio.');
-        }
         if (!upstreamProxy) {
             baseUrl = validateReverseProxy({ reverse_proxy: body.base_url }).reverseProxy;
         }
@@ -298,7 +295,7 @@ function validatePreparePayload(body) {
     if (body.secret_id !== undefined && body.secret_id !== null && body.secret_id !== '') {
         secretId = requireCanonicalString(body.secret_id, 'secret ID', /^[A-Za-z0-9_-]+$/u, 128);
     }
-    if (source === 'vertexai' && !upstreamProxy && !secretId && isVertexMultiRegion(region) && authMode !== 'full') {
+    if (source === 'vertexai' && !upstreamProxy && !baseUrl && !secretId && isVertexMultiRegion(region) && authMode !== 'full') {
         throw new PluginError(
             400,
             'VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH',

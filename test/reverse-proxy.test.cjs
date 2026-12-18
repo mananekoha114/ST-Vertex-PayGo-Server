@@ -393,7 +393,7 @@ test('a host endpoint outside the selected proxy fails preparation without issui
     }
 });
 
-test('makersuite base_url validation enforces URL rules, proxy model names, and rejects vertexai', () => {
+test('makersuite and vertexai base_url validation enforces URL rules, proxy model names, and multi-region proxy exemption', () => {
     const valid = validatePreparePayload(body('makersuite', {
         base_url: 'https://custom.example/v1/gw///',
         model: 'Gemini-2.5-Pro',
@@ -407,28 +407,45 @@ test('makersuite base_url validation enforces URL rules, proxy model names, and 
     const empty = validatePreparePayload(body('makersuite', { base_url: '', tier: 'standard' }));
     assert.equal(empty.baseUrl, undefined);
 
-    // Non-makersuite base_url is rejected with 400.
-    assert.throws(
-        () => validatePreparePayload(body('vertexai', { base_url: 'https://custom.example' })),
-        error => error.status === 400 && error.code === 'INVALID_PREPARE_REQUEST',
-    );
+    // Vertex AI base_url is accepted (including custom proxy model names and multi-region Express).
+    const vertexValid = validatePreparePayload(body('vertexai', {
+        base_url: 'https://vertex-proxy.example/v1/',
+        model: 'Gemini-4-Neon',
+        vertexai_region: 'us',
+        vertexai_auth_mode: 'express',
+        tier: 'standard',
+    }));
+    assert.equal(vertexValid.baseUrl, 'https://vertex-proxy.example/v1');
+    assert.equal(vertexValid.reverseProxy, undefined);
+    assert.equal(vertexValid.model, 'Gemini-4-Neon');
 
-    // Malformed base_url is rejected with 400.
-    for (const badBase of [null, 123, 'file:///tmp', 'ftp://example.com', 'https://u:p@example.com',
-        'https://example.com/?key=private', 'https://example.com/#frag', ' https://example.com']) {
-        assert.throws(
-            () => validatePreparePayload(body('makersuite', { base_url: badBase, tier: 'standard' })),
-            error => error.status === 400,
-        );
+    // Malformed base_url is rejected with 400 for both sources.
+    for (const source of SOURCES) {
+        for (const badBase of [null, 123, 'file:///tmp', 'ftp://example.com', 'https://u:p@example.com',
+            'https://example.com/?key=private', 'https://example.com/#frag', ' https://example.com']) {
+            assert.throws(
+                () => validatePreparePayload(body(source, { base_url: badBase, tier: 'standard' })),
+                error => error.status === 400,
+            );
+        }
     }
 });
 
-test('host runtime reads MakerSuite secret for base_url and routes to custom endpoint end to end', async () => {
+test('host runtime reads MakerSuite secret for base_url, allows keyless Luker base_url, and accepts normalized Luker URLs', async () => {
     const calls = [];
     let currentSecret = 'saved-makersuite-key';
+    const lukerNormalize = raw => {
+        const u = new URL(raw);
+        let p = u.pathname.replace(/\/+$/u, '');
+        p = p.replace(/\/(?:chat\/completions|completions|messages|responses|chat|models)$/u, '');
+        p = p.replace(/\/(?:projects\/[^/]+\/locations\/[^/]+\/publishers\/[^/]+\/)?models\/[^/]+:(?:generateContent|streamGenerateContent)$/u, '');
+        p = p.replace(/\/v\d+(?:beta\d*)?$/u, '');
+        u.pathname = p || '/';
+        return u.toString().replace(/\/+$/u, '');
+    };
     const runtime = await loadStRuntime({
         rootDir: 'C:\\fake-host',
-        readFile: async () => JSON.stringify({ name: 'luker', version: '2.9.0-rc.2' }),
+        readFile: async () => JSON.stringify({ name: '@funnycups/luker', version: '2.10.0' }),
         fileExists: () => false,
         importModule: async specifier => specifier.endsWith('/secrets.js')
             ? {
@@ -442,27 +459,27 @@ test('host runtime reads MakerSuite secret for base_url and routes to custom end
             : {
                 getGoogleApiConfig: async (request, model, endpoint) => {
                     calls.push(request.body);
+                    const normalizedBase = lukerNormalize(request.body.reverse_proxy || request.body.base_url);
                     return {
-                        url: hostProxyUrl('makersuite', request.body.reverse_proxy, model, endpoint),
+                        url: hostProxyUrl('makersuite', normalizedBase, model, endpoint),
                         headers: hostProxyHeaders('makersuite', request.body.proxy_password),
                     };
                 },
             },
     });
 
-    // Missing MakerSuite secret must fail cleanly.
+    // Official endpoint without base_url still fails when MakerSuite secret is missing.
     currentSecret = '';
     await assert.rejects(
-        () => runtime.getGoogleApiConfig({ body: { api: 'makersuite', base_url: 'https://custom.example' }, user: USER }, 'gemini-2.5-pro', 'generateContent'),
+        () => runtime.getGoogleApiConfig({ body: { api: 'makersuite' }, user: USER }, 'gemini-2.5-pro', 'generateContent'),
         error => error.status === 400 && error.code === 'GOOGLE_SECRET_MISSING',
     );
+    // Explicit secret_id must still fail cleanly even with base_url.
     await assert.rejects(
         () => runtime.getGoogleApiConfig({ body: { api: 'makersuite', base_url: 'https://custom.example', secret_id: 'missing-id' }, user: USER }, 'gemini-2.5-pro', 'generateContent'),
         error => error.status === 400 && error.code === 'EXPLICIT_SECRET_NOT_FOUND',
     );
 
-    // Present MakerSuite secret flows through prepare -> loopback -> upstream as ?key=.
-    currentSecret = 'saved-makersuite-key';
     const upstreamRequests = [];
     const upstream = http.createServer(async (req, res) => {
         for await (const chunk of req) void chunk;
@@ -471,29 +488,203 @@ test('host runtime reads MakerSuite secret for base_url and routes to custom end
         res.end(geminiReply(false));
     });
     await listen(upstream);
-    const baseUrl = `http://127.0.0.1:${upstream.address().port}/custom/gw`;
+    const originBase = `http://127.0.0.1:${upstream.address().port}`;
     const ticketStore = new TicketStore();
     const transport = createLoopbackTransport({ ticketStore });
     await transport.start();
     try {
         const prepare = createPrepareHandler({ stRuntime: runtime, ticketStore, loopbackTransport: transport });
+
+        // 1. Keyless Luker base_url with trailing /v1beta (normalized by Luker) succeeds without UNSAFE_GOOGLE_TARGET or GOOGLE_SECRET_MISSING.
+        currentSecret = '';
+        const keylessRes = response();
+        await prepare({
+            body: body('makersuite', { base_url: `${originBase}/custom/gw/v1beta`, tier: 'standard', stream: false }),
+            user: USER,
+        }, keylessRes);
+        assert.equal(keylessRes.statusCode, 200, JSON.stringify(keylessRes.body));
+        const keylessNative = nativeLoopbackRequest('makersuite', keylessRes.body, 'gemini-2.5-pro', false);
+        const keylessResult = await post(keylessNative.url, { payload: '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}' });
+        assert.equal(keylessResult.status, 200, keylessResult.text);
+        assert.equal(upstreamRequests[0].url, '/custom/gw/v1beta/models/gemini-2.5-pro:generateContent?key=');
+        assert.equal(upstreamRequests[0].headers['x-goog-api-key'], undefined);
+
+        // 2. Present MakerSuite secret + trailing /v1 flows through prepare -> loopback -> upstream as ?key=.
+        currentSecret = 'saved-makersuite-key';
         const prepared = response();
         await prepare({
-            body: body('makersuite', { base_url: `${baseUrl}/`, tier: 'standard', stream: false }),
+            body: body('makersuite', { base_url: `${originBase}/custom/gw/v1/`, tier: 'standard', stream: false }),
             user: USER,
         }, prepared);
         assert.equal(prepared.statusCode, 200, JSON.stringify(prepared.body));
         assert.doesNotMatch(JSON.stringify(prepared.body), /saved-makersuite-key|custom\/gw/u);
-        assert.equal(calls.length, 1);
-        assert.equal(calls[0].reverse_proxy, baseUrl);
-        assert.equal(calls[0].proxy_password, 'saved-makersuite-key');
+        assert.equal(calls.at(-1).reverse_proxy, `${originBase}/custom/gw/v1`);
+        assert.equal(calls.at(-1).proxy_password, 'saved-makersuite-key');
 
         const native = nativeLoopbackRequest('makersuite', prepared.body, 'gemini-2.5-pro', false);
         const result = await post(native.url, { payload: '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}' });
         assert.equal(result.status, 200, result.text);
-        assert.equal(upstreamRequests.length, 1);
-        assert.equal(upstreamRequests[0].url, '/custom/gw/v1beta/models/gemini-2.5-pro:generateContent?key=saved-makersuite-key');
-        assert.equal(upstreamRequests[0].headers['x-goog-api-key'], undefined);
+        assert.equal(upstreamRequests.length, 2);
+        assert.equal(upstreamRequests[1].url, '/custom/gw/v1beta/models/gemini-2.5-pro:generateContent?key=saved-makersuite-key');
+        assert.equal(upstreamRequests[1].headers['x-goog-api-key'], undefined);
+
+        // 3. Trailing /v1/chat/completions or full model endpoint is also normalized safely while keeping origin locked.
+        const suffixed = response();
+        await prepare({
+            body: body('makersuite', { base_url: `${originBase}/v1/chat/completions`, tier: 'standard', stream: false }),
+            user: USER,
+        }, suffixed);
+        assert.equal(suffixed.statusCode, 200, JSON.stringify(suffixed.body));
+        const suffixedNative = nativeLoopbackRequest('makersuite', suffixed.body, 'gemini-2.5-pro', false);
+        const suffixedResult = await post(suffixedNative.url, { payload: '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}' });
+        assert.equal(suffixedResult.status, 200, suffixedResult.text);
+        assert.equal(upstreamRequests[2].url, '/v1beta/models/gemini-2.5-pro:generateContent?key=saved-makersuite-key');
+    } finally {
+        ticketStore.close();
+        await transport.close();
+        await close(upstream);
+    }
+});
+
+test('Vertex AI Luker base_url supports Express, Full OAuth, keyless proxies, and Gemini 4 v1beta1 rewrite', async () => {
+    const { generateKeyPairSync } = require('node:crypto');
+    const { EventEmitter } = require('node:events');
+    const { privateKey } = generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    let expressKey = 'AQ.vertex-express-secret-key';
+    let serviceAccountJson = '';
+    const runtime = await loadStRuntime({
+        rootDir: 'C:\\fake-host',
+        readFile: async () => JSON.stringify({ name: '@funnycups/luker', version: '2.10.0' }),
+        fileExists: () => false,
+        oauthRequest: (_url, _options, callback) => {
+            const req = new EventEmitter();
+            req.setTimeout = () => {};
+            req.destroy = () => {};
+            req.end = () => {
+                const res = new EventEmitter();
+                res.statusCode = 200;
+                res.destroy = () => {};
+                callback(res);
+                res.emit('data', Buffer.from(JSON.stringify({ access_token: 'ya29.fake-oauth-access-token', expires_in: 3600 })));
+                res.emit('end');
+            };
+            return req;
+        },
+        importModule: async specifier => specifier.endsWith('/secrets.js')
+            ? {
+                SECRET_KEYS: {
+                    MAKERSUITE: 'makersuite',
+                    VERTEXAI: 'vertexai',
+                    VERTEXAI_SERVICE_ACCOUNT: 'vertexai_service_account',
+                },
+                readSecret(_dirs, key, secretId) {
+                    if (secretId === 'missing-id') return '';
+                    if (key === 'vertexai') return expressKey;
+                    if (key === 'vertexai_service_account') return serviceAccountJson;
+                    return '';
+                },
+            }
+            : {
+                getGoogleApiConfig: async () => { throw new Error('Should not call host googleModule for Vertex base_url'); },
+            },
+    });
+
+    const upstreamRequests = [];
+    const upstream = http.createServer(async (req, res) => {
+        for await (const chunk of req) void chunk;
+        upstreamRequests.push({ url: req.url, headers: req.headers });
+        res.setHeader('Content-Type', 'application/json');
+        res.end(geminiReply(false));
+    });
+    await listen(upstream);
+    const originBase = `http://127.0.0.1:${upstream.address().port}`;
+    const ticketStore = new TicketStore();
+    const transport = createLoopbackTransport({ ticketStore });
+    await transport.start();
+    try {
+        const prepare = createPrepareHandler({ stRuntime: runtime, ticketStore, loopbackTransport: transport });
+
+        // 1. Vertex Express + Luker base_url with /v1 suffix + Gemini 4 model -> normalizes and rewrites to v1beta1 with x-goog-api-key.
+        const expressRes = response();
+        await prepare({
+            body: body('vertexai', {
+                base_url: `${originBase}/vertex-gw/v1/`,
+                model: 'gemini-4-neon',
+                vertexai_auth_mode: 'express',
+                vertexai_region: 'global',
+                tier: 'standard',
+                stream: false,
+            }),
+            user: USER,
+        }, expressRes);
+        assert.equal(expressRes.statusCode, 200, JSON.stringify(expressRes.body));
+        const expressNative = nativeLoopbackRequest('vertexai', expressRes.body, 'gemini-4-neon', false);
+        const expressResult = await post(expressNative.url, {
+            headers: { Authorization: `Bearer ${expressRes.body.proxySecret}` },
+            payload: '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}',
+        });
+        assert.equal(expressResult.status, 200, expressResult.text);
+        assert.equal(upstreamRequests[0].url, '/vertex-gw/v1beta1/publishers/google/models/gemini-4-neon:generateContent');
+        assert.equal(upstreamRequests[0].headers['x-goog-api-key'], 'AQ.vertex-express-secret-key');
+        assert.equal(upstreamRequests[0].headers.authorization, undefined);
+
+        // 2. Vertex Express keyless + multi-region 'us' + base_url -> permitted without VERTEX_SECRET_MISSING or FULL_AUTH error.
+        expressKey = '';
+        const keylessRes = response();
+        await prepare({
+            body: body('vertexai', {
+                base_url: `${originBase}/v1`,
+                model: 'gemini-2.5-pro',
+                vertexai_auth_mode: 'express',
+                vertexai_region: 'us',
+                tier: 'standard',
+                stream: false,
+            }),
+            user: USER,
+        }, keylessRes);
+        assert.equal(keylessRes.statusCode, 200, JSON.stringify(keylessRes.body));
+        const keylessNative = nativeLoopbackRequest('vertexai', keylessRes.body, 'gemini-2.5-pro', false);
+        const keylessResult = await post(keylessNative.url, {
+            headers: { Authorization: `Bearer ${keylessRes.body.proxySecret}` },
+            payload: '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}',
+        });
+        assert.equal(keylessResult.status, 200, keylessResult.text);
+        assert.equal(upstreamRequests[1].url, '/v1/publishers/google/models/gemini-2.5-pro:generateContent');
+        assert.equal(upstreamRequests[1].headers['x-goog-api-key'], undefined);
+        assert.equal(upstreamRequests[1].headers.authorization, undefined);
+
+        // 3. Vertex Full (Service Account JSON) + Luker base_url with /v1beta1 suffix -> keeps project/location path and OAuth Bearer token.
+        serviceAccountJson = JSON.stringify({
+            type: 'service_account',
+            project_id: 'my-gcp-project',
+            private_key: privateKey,
+            client_email: 'bot@my-gcp-project.iam.gserviceaccount.com',
+        });
+        const fullRes = response();
+        await prepare({
+            body: body('vertexai', {
+                base_url: `${originBase}/cf-proxy/v1beta1`,
+                model: 'gemini-helium',
+                vertexai_auth_mode: 'full',
+                vertexai_region: 'global',
+                tier: 'standard',
+                stream: false,
+            }),
+            user: USER,
+        }, fullRes);
+        assert.equal(fullRes.statusCode, 200, JSON.stringify(fullRes.body));
+        const fullNative = nativeLoopbackRequest('vertexai', fullRes.body, 'gemini-helium', false);
+        const fullResult = await post(fullNative.url, {
+            headers: { Authorization: `Bearer ${fullRes.body.proxySecret}` },
+            payload: '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}',
+        });
+        assert.equal(fullResult.status, 200, fullResult.text);
+        assert.equal(upstreamRequests[2].url, '/cf-proxy/v1beta1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-helium:generateContent');
+        assert.equal(upstreamRequests[2].headers.authorization, 'Bearer ya29.fake-oauth-access-token');
     } finally {
         ticketStore.close();
         await transport.close();

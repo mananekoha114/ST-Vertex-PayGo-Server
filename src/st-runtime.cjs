@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { PluginError } = require('./errors.cjs');
+const { normalizeGoogleProxyBase } = require('./upstream-proxy.cjs');
 const { createVertexOAuthClient } = require('./vertex-oauth.cjs');
 const { isVertexMultiRegion, vertexApiHost } = require('./vertex-regions.cjs');
 
@@ -247,6 +248,9 @@ async function loadStRuntime({
                 }
                 throw new PluginError(401, 'AUTHENTICATED_USER_REQUIRED', 'An authenticated SillyTavern user is required.');
             }
+            const customBaseUrl = typeof request?.body?.base_url === 'string' && request.body.base_url
+                ? request.body.base_url
+                : '';
             const requestedAuthMode = request.body.vertexai_auth_mode || 'express';
             const region = request.body.vertexai_region || 'us-central1';
             if (requestedAuthMode !== 'express' && requestedAuthMode !== 'full') {
@@ -255,7 +259,7 @@ async function loadStRuntime({
                 }
                 throw new PluginError(400, 'VERTEX_AUTH_CONFIGURATION_FAILED', 'Google authentication is unavailable for this configuration.');
             }
-            if (!secretId && isVertexMultiRegion(region) && requestedAuthMode !== 'full') {
+            if (!customBaseUrl && !secretId && isVertexMultiRegion(region) && requestedAuthMode !== 'full') {
                 throw new PluginError(
                     400,
                     'VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH',
@@ -299,25 +303,33 @@ async function loadStRuntime({
                     }
                 }
             } else if (requestedAuthMode === 'full') {
-                if (useHostAccessTokenFallback && !hasHostVertexFullHelpers()) {
-                    throw new PluginError(400, 'VERTEX_AUTH_CONFIGURATION_FAILED', 'Google authentication is unavailable for this configuration.');
-                }
                 credential = readHostSecret(directories, secretsModule.SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, '');
                 if (typeof credential !== 'string' || !credential) {
-                    throw new PluginError(400, 'VERTEX_SECRET_MISSING', 'Vertex AI service account JSON is missing.', {
-                        details: { authMode: 'full' },
-                    });
+                    if (!customBaseUrl) {
+                        if (useHostAccessTokenFallback && !hasHostVertexFullHelpers()) {
+                            throw new PluginError(400, 'VERTEX_AUTH_CONFIGURATION_FAILED', 'Google authentication is unavailable for this configuration.');
+                        }
+                        throw new PluginError(400, 'VERTEX_SECRET_MISSING', 'Vertex AI service account JSON is missing.', {
+                            details: { authMode: 'full' },
+                        });
+                    }
+                    credential = '';
+                } else if (useHostAccessTokenFallback && !hasHostVertexFullHelpers()) {
+                    throw new PluginError(400, 'VERTEX_AUTH_CONFIGURATION_FAILED', 'Google authentication is unavailable for this configuration.');
                 }
             } else {
                 credential = readHostSecret(directories, secretsModule.SECRET_KEYS.VERTEXAI, '');
                 if (typeof credential !== 'string' || !credential) {
-                    throw new PluginError(400, 'VERTEX_SECRET_MISSING', 'Vertex AI Express API key is missing.', {
-                        details: { authMode: 'express' },
-                    });
+                    if (!customBaseUrl) {
+                        throw new PluginError(400, 'VERTEX_SECRET_MISSING', 'Vertex AI Express API key is missing.', {
+                            details: { authMode: 'express' },
+                        });
+                    }
+                    credential = '';
                 }
             }
 
-            if (isVertexMultiRegion(region) && effectiveAuthMode !== 'full') {
+            if (!customBaseUrl && isVertexMultiRegion(region) && effectiveAuthMode !== 'full') {
                 throw new PluginError(
                     400,
                     'VERTEX_MULTI_REGION_REQUIRES_FULL_AUTH',
@@ -326,8 +338,18 @@ async function loadStRuntime({
                 );
             }
 
-            const host = vertexApiHost(region);
-            const baseUrl = `https://${host}/v1`;
+            const baseUrl = customBaseUrl
+                ? `${normalizeGoogleProxyBase(customBaseUrl)}/v1`
+                : `https://${vertexApiHost(region)}/v1`;
+            if (customBaseUrl && !credential) {
+                const projectId = request.body.vertexai_express_project_id;
+                const pathPrefix = projectId ? `/projects/${projectId}/locations/${region}` : '';
+                return {
+                    url: `${baseUrl}${pathPrefix}/publishers/google/models/${model}:${endpoint}`,
+                    headers: { 'Content-Type': 'application/json' },
+                    credentialMeta: resolveReverseProxyCredentialMeta(customBaseUrl, ''),
+                };
+            }
             if (effectiveAuthMode === 'express') {
                 const projectId = request.body.vertexai_express_project_id;
                 const pathPrefix = projectId ? `/projects/${projectId}/locations/${region}` : '';
@@ -358,25 +380,33 @@ async function loadStRuntime({
             }
             throw new PluginError(401, 'AUTHENTICATED_USER_REQUIRED', 'An authenticated SillyTavern user is required.');
         }
-        const apiKey = readHostSecret(directories, secretsModule.SECRET_KEYS.MAKERSUITE, secretId);
-        if (typeof apiKey !== 'string' || !apiKey) {
-            if (secretId) {
-                throw new PluginError(400, 'EXPLICIT_SECRET_NOT_FOUND', 'The requested Google AI Studio secret was not found.');
-            }
-            throw new PluginError(400, 'GOOGLE_SECRET_MISSING', 'Google AI Studio API key is missing.');
-        }
-
         const customBaseUrl = typeof request?.body?.base_url === 'string' && request.body.base_url
             ? request.body.base_url
             : '';
+        const rawApiKey = readHostSecret(directories, secretsModule.SECRET_KEYS.MAKERSUITE, secretId);
+        const apiKey = typeof rawApiKey === 'string' ? rawApiKey : '';
+        if (!apiKey) {
+            if (secretId) {
+                throw new PluginError(400, 'EXPLICIT_SECRET_NOT_FOUND', 'The requested Google AI Studio secret was not found.');
+            }
+            if (!customBaseUrl) {
+                throw new PluginError(400, 'GOOGLE_SECRET_MISSING', 'Google AI Studio API key is missing.');
+            }
+        }
+
         const hostRequest = customBaseUrl
             ? { ...request, body: { ...request.body, reverse_proxy: customBaseUrl, proxy_password: apiKey } }
             : request;
         const config = await googleModule.getGoogleApiConfig(hostRequest, model, endpoint);
+        const headers = apiKey
+            ? { ...config.headers, 'x-goog-api-key': apiKey }
+            : { ...config.headers };
         return {
             ...config,
-            headers: { ...config.headers, 'x-goog-api-key': apiKey },
-            credentialMeta: resolveSecretCredentialMeta(directories, secretsModule.SECRET_KEYS.MAKERSUITE, secretId, apiKey),
+            headers,
+            credentialMeta: apiKey
+                ? resolveSecretCredentialMeta(directories, secretsModule.SECRET_KEYS.MAKERSUITE, secretId, apiKey)
+                : resolveReverseProxyCredentialMeta(customBaseUrl, ''),
         };
     };
 
