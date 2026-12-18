@@ -15,7 +15,7 @@ const { describeError } = require('./log-store.cjs');
 const { PLUGIN_ID, PROTOCOL_VERSION, validatePreparePayload } = require('./protocol.cjs');
 const { prepareGoogleHeaders, prepareGoogleTarget } = require('./target-policy.cjs');
 const { takeProxyKey } = require('./upstream-proxy.cjs');
-const { GEMINI4_MODELS } = require('./gemini4-models.cjs');
+const { GEMINI4_MODELS, supportsCacheControlModel } = require('./gemini4-models.cjs');
 const { VERTEX_MULTI_REGIONS } = require('./vertex-regions.cjs');
 const EXPLICIT_SECRET_ERROR_CODES = new Set([
     'EXPLICIT_SECRET_UNSUPPORTED',
@@ -46,6 +46,7 @@ function prepareLogContext(config, startedAt, additional = undefined) {
             region: config.region,
             stream: config.stream,
             paygoOnly: config.paygoOnly,
+            cacheControl: config.cacheControl,
         } : {}),
         durationMs: Date.now() - startedAt,
         ...additional,
@@ -129,6 +130,9 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
                 reservation = undefined;
                 return undefined;
             }
+            const effectiveCacheControl = config.cacheControl === 'off' && supportsCacheControlModel(config.model)
+                ? 'off'
+                : 'default';
             try {
                 usageReference = usageStore?.create(request.user, {
                     chatId: config.usageChatId ?? null,
@@ -137,6 +141,7 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
                     tier: config.tier,
                     region: config.region ?? null,
                     stream: config.stream,
+                    cacheControl: effectiveCacheControl,
                     price: config.usagePrice,
                     credentialId: googleConfig.credentialMeta?.credentialId ?? null,
                     credentialLabel: googleConfig.credentialMeta?.credentialLabel ?? null,
@@ -159,6 +164,7 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
                 endpoint,
                 tier: config.tier,
                 region: config.region,
+                cacheControl: effectiveCacheControl,
                 usageReference: usageReference ? { file: usageReference.file, id: usageReference.id } : null,
             });
             reservation = undefined;
@@ -174,6 +180,8 @@ function createPrepareHandler({ stRuntime, ticketStore, loopbackTransport, logSt
                 nativeGemini4: true,
                 nativeGemini4Models: [...GEMINI4_MODELS],
                 vertexMultiRegions: [...VERTEX_MULTI_REGIONS],
+                supportsCacheControl: true,
+                supportsCacheWritePricing: true,
                 // A prepared Vertex target is always v1, with or without a proxy
                 // base; the native route rewrites Gemini 4 to v1beta1 itself.
                 nativeGeminiApiVersion: config.source === 'makersuite'

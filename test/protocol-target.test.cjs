@@ -42,6 +42,7 @@ test('prepare protocol accepts a canonical Vertex Gemini request', () => {
         stream: true,
         tier: 'flex',
         paygoOnly: false,
+        cacheControl: 'default',
         expressProjectId: undefined,
         secretId: undefined,
         usageChatId: undefined,

@@ -132,6 +132,7 @@ class UsageStore {
             tier: details.tier,
             region: details.region ?? null,
             stream: details.stream,
+            ...(details.cacheControl === 'off' ? { cacheControl: 'off' } : {}),
             status: 'pending',
             usage: null,
             price: clone(details.price ?? null),

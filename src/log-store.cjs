@@ -44,6 +44,7 @@ const CLIENT_DETAIL_VALIDATORS = Object.freeze({
     region: value => typeof value === 'string' && REGION_PATTERN.test(value),
     stream: value => typeof value === 'boolean',
     paygoOnly: value => typeof value === 'boolean',
+    cacheControl: value => ['default', 'off'].includes(value),
     durationMs: value => Number.isSafeInteger(value) && value >= 0 && value <= 24 * 60 * 60_000,
     serverStatus: value => isBoundedIdentifier(value, 32),
     supportLevel: value => isBoundedIdentifier(value, 32),

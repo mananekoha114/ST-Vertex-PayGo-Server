@@ -3,8 +3,16 @@
 const { StringDecoder } = require('node:string_decoder');
 
 const COUNT_FIELDS = Object.freeze([
-    'promptTokenCount', 'cachedContentTokenCount', 'candidatesTokenCount',
+    'promptTokenCount', 'cachedContentTokenCount', 'cacheWriteTokenCount', 'candidatesTokenCount',
     'thoughtsTokenCount', 'toolUsePromptTokenCount', 'totalTokenCount',
+]);
+const CACHE_WRITE_ALIAS_FIELDS = Object.freeze([
+    'cacheWriteTokenCount',
+    'cachedContentWriteTokenCount',
+    'cacheCreationTokenCount',
+    'cacheCreationInputTokenCount',
+    'cache_write_token_count',
+    'cache_creation_input_tokens',
 ]);
 const DETAIL_FIELDS = Object.freeze([
     'promptTokensDetails', 'cacheTokensDetails', 'candidatesTokensDetails', 'toolUsePromptTokensDetails',
@@ -28,6 +36,14 @@ function sanitizeUsage(value) {
     const usage = {};
     for (const field of COUNT_FIELDS) {
         if (Number.isSafeInteger(value[field]) && value[field] >= 0) usage[field] = value[field];
+    }
+    if (usage.cacheWriteTokenCount === undefined) {
+        for (const alias of CACHE_WRITE_ALIAS_FIELDS) {
+            if (Number.isSafeInteger(value[alias]) && value[alias] >= 0) {
+                usage.cacheWriteTokenCount = value[alias];
+                break;
+            }
+        }
     }
     for (const field of DETAIL_FIELDS) {
         const details = sanitizeDetails(value[field]);
@@ -56,10 +72,15 @@ function normalizeOpenAIUsage(value) {
     const completion = nonNegativeInt(value.completion_tokens);
     const total = nonNegativeInt(value.total_tokens);
     const cached = nonNegativeInt(value.prompt_tokens_details?.cached_tokens);
+    const cacheWrite = nonNegativeInt(value.prompt_tokens_details?.cache_write_tokens)
+        ?? nonNegativeInt(value.prompt_tokens_details?.cache_creation_tokens)
+        ?? nonNegativeInt(value.prompt_tokens_details?.cache_creation_input_tokens)
+        ?? nonNegativeInt(value.cache_creation_input_tokens);
     const thoughts = nonNegativeInt(value.completion_tokens_details?.reasoning_tokens);
     const usage = {};
     if (prompt !== undefined) usage.promptTokenCount = prompt;
     if (cached !== undefined) usage.cachedContentTokenCount = cached;
+    if (cacheWrite !== undefined) usage.cacheWriteTokenCount = cacheWrite;
     if (completion !== undefined) usage.candidatesTokenCount = Math.max(0, completion - (thoughts ?? 0));
     if (thoughts !== undefined) usage.thoughtsTokenCount = thoughts;
     if (total !== undefined) usage.totalTokenCount = total;

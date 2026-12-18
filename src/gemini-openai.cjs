@@ -8,6 +8,7 @@ const { Transform } = require('node:stream');
 const { randomUUID } = require('node:crypto');
 const { BoundedBuffer } = require('./bounded-buffer.cjs');
 const { PluginError } = require('./errors.cjs');
+const { supportsCacheControlModel, maxThinkingLevel, minThinkingLevel } = require('./gemini4-models.cjs');
 const { isDeepStrictEqual } = require('node:util');
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_FRAME_BYTES = 1024 * 1024;
@@ -209,26 +210,33 @@ function toGeminiRequest(payload) {
     }
     if (payload.reasoning_effort !== undefined) {
         const effort = payload.reasoning_effort;
-        if (!['none', 'minimal', 'low', 'medium', 'high'].includes(effort)) fail('Unsupported reasoning_effort.');
+        if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(effort)) fail('Unsupported reasoning_effort.');
         const model = String(payload.model || '').replace(/^google\//u, '');
         if (model.startsWith('gemini-2.5')) {
+            if (effort === 'xhigh') fail('Gemini 2.5 does not support xhigh reasoning_effort.');
             if (effort === 'none' && model.includes('pro')) fail('Gemini 2.5 Pro cannot disable thinking.');
             generation.thinkingConfig = { thinkingBudget: { none: 0, minimal: 1024, low: 1024, medium: 8192, high: 24576 }[effort] };
         } else if (/^gemini-3(?:\.|-)/u.test(model)) {
-            if (effort === 'none') fail('Gemini 3 cannot disable thinking.');
+            if (effort === 'none' || effort === 'xhigh') fail('Gemini 3 does not support this reasoning_effort.');
             generation.thinkingConfig = { thinkingLevel: (effort === 'minimal' && model.includes('pro') ? 'low' : effort).toUpperCase() };
+        } else if (supportsCacheControlModel(model)) {
+            if (effort === 'none') fail('Gemini 4 cannot disable thinking.');
+            if (effort === 'xhigh' && maxThinkingLevel(model) !== 'XHIGH') fail(`${model} does not support xhigh reasoning_effort.`);
+            generation.thinkingConfig = {
+                thinkingLevel: effort === 'minimal' ? minThinkingLevel(model) : effort.toUpperCase(),
+            };
         } else fail('reasoning_effort requires a supported thinking model.');
     }
     if (payload.extra_body !== undefined) {
         fields(payload.extra_body, ['google'], 'extra_body');
-        fields(payload.extra_body.google, ['thinking_config', 'safety_settings'], 'extra_body.google');
+        fields(payload.extra_body.google, ['thinking_config', 'safety_settings', 'cache_control'], 'extra_body.google');
         const google = payload.extra_body.google;
         if (google.thinking_config !== undefined) {
             if (generation.thinkingConfig) fail('reasoning_effort and thinking_config are mutually exclusive.');
             fields(google.thinking_config, ['thinking_budget', 'thinking_level', 'include_thoughts'], 'thinking_config');
             const config = google.thinking_config;
             if (config.thinking_budget !== undefined && (!Number.isInteger(config.thinking_budget) || config.thinking_budget < -1)) fail('Invalid thinking_budget.');
-            if (config.thinking_level !== undefined && !['minimal', 'low', 'medium', 'high'].includes(config.thinking_level)) fail('Invalid thinking_level.');
+            if (config.thinking_level !== undefined && !['minimal', 'low', 'medium', 'high', 'xhigh'].includes(config.thinking_level)) fail('Invalid thinking_level.');
             if (config.thinking_level !== undefined && config.thinking_budget !== undefined) fail('Specify thinking_level or thinking_budget.');
             if (config.include_thoughts !== undefined && typeof config.include_thoughts !== 'boolean') fail('Invalid include_thoughts.');
             generation.thinkingConfig = {};
@@ -241,6 +249,16 @@ function toGeminiRequest(payload) {
                 if (typeof setting.category !== 'string' || typeof setting.threshold !== 'string') fail('Invalid safety setting.');
                 return { ...setting };
             });
+        }
+        if (google.cache_control !== undefined) {
+            fields(google.cache_control, ['mode'], 'extra_body.google.cache_control');
+            const mode = String(google.cache_control.mode ?? '').trim().toLowerCase();
+            if (!['default', 'off'].includes(mode)) fail('Invalid cache_control mode.');
+            const model = String(payload.model || '').replace(/^google\//u, '');
+            if (mode === 'off') {
+                if (!supportsCacheControlModel(model)) fail('cache_control is supported only on Gemini 4 / Gemini Helium models.');
+                result.cache_control = { mode: 'off' };
+            }
         }
     }
     if (payload.tools !== undefined) {
@@ -280,10 +298,14 @@ function toGeminiRequest(payload) {
 function usage(metadata) {
     if (!metadata) return undefined;
     if (!object(metadata)) throw new PluginError(502, 'GEMINI_INVALID_RESPONSE', 'Google returned invalid usage metadata.');
-    for (const field of ['promptTokenCount', 'candidatesTokenCount', 'thoughtsTokenCount', 'cachedContentTokenCount', 'totalTokenCount']) if (metadata[field] !== undefined && (!Number.isSafeInteger(metadata[field]) || metadata[field] < 0)) throw new PluginError(502, 'GEMINI_INVALID_RESPONSE', 'Google returned invalid token counts.');
+    for (const field of ['promptTokenCount', 'candidatesTokenCount', 'thoughtsTokenCount', 'cachedContentTokenCount', 'cacheWriteTokenCount', 'totalTokenCount']) if (metadata[field] !== undefined && (!Number.isSafeInteger(metadata[field]) || metadata[field] < 0)) throw new PluginError(502, 'GEMINI_INVALID_RESPONSE', 'Google returned invalid token counts.');
     const prompt = metadata.promptTokenCount || 0;
     const completion = (metadata.candidatesTokenCount || 0) + (metadata.thoughtsTokenCount || 0);
-    return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: metadata.totalTokenCount ?? prompt + completion, prompt_tokens_details: { cached_tokens: metadata.cachedContentTokenCount || 0 }, completion_tokens_details: { reasoning_tokens: metadata.thoughtsTokenCount || 0 } };
+    const promptDetails = {
+        cached_tokens: metadata.cachedContentTokenCount || 0,
+        ...(metadata.cacheWriteTokenCount !== undefined ? { cache_write_tokens: metadata.cacheWriteTokenCount } : {}),
+    };
+    return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: metadata.totalTokenCount ?? prompt + completion, prompt_tokens_details: promptDetails, completion_tokens_details: { reasoning_tokens: metadata.thoughtsTokenCount || 0 } };
 }
 function finish(reason, tools) {
     if (reason === 'STOP') return tools ? 'tool_calls' : 'stop';

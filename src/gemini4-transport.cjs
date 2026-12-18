@@ -5,7 +5,7 @@ const { readBoundedStream } = require('./bounded-buffer.cjs');
 const { PluginError, asPluginError, errorPayload } = require('./errors.cjs');
 const { sanitizeUsage } = require('./usage-capture.cjs');
 const { validatePreparedGoogleTarget } = require('./target-policy.cjs');
-const { isGemini4Model } = require('./gemini4-models.cjs');
+const { isGemini4Model, supportsCacheControlModel } = require('./gemini4-models.cjs');
 const { buildUpstreamRequest, redactProxySecret, toVertexBetaTarget } = require('./upstream-proxy.cjs');
 
 const protocolError = (code, message) => new PluginError(502, code, message);
@@ -84,6 +84,11 @@ async function runGemini4Transport({ request, response, ticketData, target, upst
         for (const key of ['temperature', 'topP', 'topK', 'candidateCount', 'presencePenalty', 'frequencyPenalty']) delete config[key];
         original.generationConfig = config;
         if (ticketData.source === 'makersuite' && ticketData.tier === 'flex') { delete original.serviceTier; original.service_tier = 'flex'; }
+        if (ticketData.cacheControl === 'off' && supportsCacheControlModel(ticketData.model)) {
+            delete original.cacheControl;
+            delete original.cache_control;
+            original.cache_control = { mode: 'off' };
+        }
         const budget = config.maxOutputTokens;
         const bounded = Number.isSafeInteger(budget) && budget > 0;
         let spent = 0;
