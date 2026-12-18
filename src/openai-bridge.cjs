@@ -374,6 +374,7 @@ function createOpenAIBridge({ stRuntime, upstreamRequest = https.request, maxBod
                             tier: state.connection.source === 'vertexai' ? tierPolicy.tier : 'standard',
                             region: state.connection.source === 'vertexai' ? state.connection.region : null,
                             stream: payload.stream === true,
+                            ...(forwarded?.cache_control?.mode === 'off' ? { cacheControl: 'off' } : {}),
                             price: null,
                             credentialId: config.credentialMeta?.credentialId ?? state.credentialMeta?.credentialId ?? null,
                             credentialLabel: config.credentialMeta?.credentialLabel ?? state.credentialMeta?.credentialLabel ?? null,

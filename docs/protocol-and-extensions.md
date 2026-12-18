@@ -28,7 +28,7 @@ Breaking wire changes increment `protocolVersion`. Additive optional request fie
 
 ### 2.1 `GET /api/plugins/vertex-paygo/health`
 
-Returns server readiness, `protocolVersion: 3`, `transport: "loopback-http"`, and feature capability flags (including `capabilities.usage`, `capabilities.credentialUsage`, `capabilities.vertexMultiRegions: ["us", "eu"]`, `capabilities.nativeGemini4`, `capabilities.updater`, `capabilities.dataBackups`, and OpenAI bridge flags).
+Returns server readiness, `protocolVersion: 3`, `transport: "loopback-http"`, and feature capability flags (including `capabilities.usage`, `capabilities.credentialUsage`, `capabilities.vertexMultiRegions: ["us", "eu"]`, `capabilities.nativeGemini4`, `capabilities.cacheControl`, `capabilities.cacheWritePricing`, `capabilities.updater`, `capabilities.dataBackups`, and OpenAI bridge flags).
 
 ### 2.2 `POST /api/plugins/vertex-paygo/prepare`
 
@@ -44,7 +44,8 @@ Issues a single-use, 5-minute loopback proxy ticket bound to the authenticated h
 - Optional upstream routing overrides:
   - `reverse_proxy` (+ `proxy_password`): Standard SillyTavern reverse-proxy mode. Credentials come from `proxy_password` (or host proxy behavior) rather than Google official secrets.
   - `base_url` (**optional, `makersuite` only when `reverse_proxy` is absent**): Supports custom AI Studio base URLs (such as Luker's `base_url` field) while **still requiring and reading the user's saved MakerSuite API key** (`SECRET_KEYS.MAKERSUITE` / `secret_id`). Validated with the same `http:` / `https:` origin-and-prefix rules as `reverse_proxy` (credentials, query string, and hash are rejected). When `reverse_proxy` or `base_url` is set, custom proxy model names matching `gemini-*` are accepted.
-- Optional usage ledger metadata: `usageChatId`, `usageOrigin` (`"chat" | "chat-background" | "background"`, defaults to `"chat"` when `usageChatId` is present or `"background"` otherwise), `usagePrice` (immutable price snapshot in USD per 1M tokens, or `null`).
+- Optional cache write opt-out: `cacheControl` (`"default" | "off"`, defaults to `"default"`). When `"off"` and the model is a Gemini 4 / Gemini Helium model, the loopback proxy injects top-level `"cache_control": { "mode": "off" }` into every upstream request (including continuation hops) and records `cacheControl: "off"` in the usage ledger. Non-Gemini-4 models omit `cache_control` on send.
+- Optional usage ledger metadata: `usageChatId`, `usageOrigin` (`"chat" | "chat-background" | "background"`, defaults to `"chat"` when `usageChatId` is present or `"background"` otherwise), `usagePrice` (immutable price snapshot in USD per 1M tokens—optionally including `cacheWriteInput`, `cacheWriteEffectiveFrom` in Google HQ Pacific Time `YYYY-MM-DD`, and `cacheWriteMinTokens`—or `null`).
   - Usage records are always created when `usageStore` is available, even when `usageChatId` is omitted (`chatId: null`). Each record also stores non-sensitive credential metadata (`credentialId`, `credentialLabel`) resolved from the active/explicit host secret or normalized reverse-proxy URL (never raw secrets or `proxy_password`). OpenAI bridge chat completion requests are also recorded with `chatId: null` and `requestOrigin: "bridge"`.
 
 **Response fields**:
@@ -57,13 +58,16 @@ Issues a single-use, 5-minute loopback proxy ticket bound to the authenticated h
   "proxySecret": "<high-entropy-bearer-token>",
   "usageId": "<usage-record-id-or-null>",
   "nativeGemini4": true,
-  "nativeGemini4Models": ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon", "gemini-4-argon-cyber-permissive"],
+  "nativeGemini4Models": ["gemini-helium", "gemini-4-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon", "gemini-4-argon-cyber-permissive"],
   "vertexMultiRegions": ["us", "eu"],
+  "supportsCacheControl": true,
+  "supportsCacheWritePricing": true,
   "nativeGeminiApiVersion": "v1beta"
 }
 ```
 
 - **Multi-region capability check (`vertexMultiRegions`)**: Frontends and `window.STVertexPayGo.prepareTicket()` inspect `prepared.vertexMultiRegions` when preparing an official (`!reverse_proxy`) Vertex `us` or `eu` request. If talking to an older `protocolVersion: 3` server that predates `vertexMultiRegions`, the client fails closed before forwarding (`MULTI_REGION_SERVER_UPGRADE_REQUIRED`) instead of letting the old server connect to non-existent `{us|eu}-aiplatform.googleapis.com`.
+- **Cache-control capability check (`supportsCacheControl`)**: When `cacheControl: "off"` is requested for a Gemini 4 / Gemini Helium model against an older server that does not advertise `supportsCacheControl: true`, the frontend fails closed (`CACHE_CONTROL_SERVER_UPGRADE_REQUIRED`) so cache-write opt-out is never silently dropped. Older servers that reject extended `usagePrice` fields are handled transparently by `serverClient.prepare` stripping optional cache-write pricing snapshot fields when `cacheControl` is `"default"`.
 
 **Cancellation & abort semantics**:
 
@@ -111,7 +115,7 @@ Requests targeting supported Gemini 4 models on `vertexai` or `makersuite` are r
 
 ### 3.1 Parameter Normalization & Non-Streaming Fields
 
-- `reasoning_effort` values `"off"`, `"none"`, `"min"`, and `"minimal"` map to Gemini thinking level `"LOW"` and force `thinkingConfig.includeThoughts` to `false` (even when `include_reasoning` is `true`). Other effort values (`"auto"`, `"low"`, `"medium"`, `"high"`, `"max"`) preserve `includeThoughts: Boolean(include_reasoning)`.
+- `reasoning_effort` values `"off"`, `"none"`, `"min"`, and `"minimal"` map to Gemini thinking level `"MINIMAL"` on `gemini-helium` / `gemini-4-helium` and `"LOW"` on other Gemini 4 models, and force `thinkingConfig.includeThoughts` to `false` (even when `include_reasoning` is `true`). Other effort values (`"auto"`, `"low"`, `"medium"`, `"high"`, `"max"`) preserve `includeThoughts: Boolean(include_reasoning)`, with `"max"` mapping to `"XHIGH"` on Hydrogen / Helium and `"HIGH"` on Carbon / Argon / Neon.
 - Assistant prefill (a converted prompt ending with a `model` turn) is rejected with `400 GEMINI4_PREFILL_UNSUPPORTED` unless the request is an explicit continuation (`type: 'continue'` or `continue_prefill: true`), in which case a continuation `user` turn is appended. Requests using `custom_prompt_post_processing: 'single'` convert the prompt into a single `user` turn before this check and succeed normally.
 - OpenAI-style `tool.function.strict` is stripped from function declarations before forwarding to Google's native API.
 - Non-streaming responses preserve existing native fields (`candidates`, `usageMetadata`, `responseContent`, `nativeGeminiSignature`) and additionally populate:

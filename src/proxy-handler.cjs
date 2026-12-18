@@ -16,6 +16,7 @@ const { describeError } = require('./log-store.cjs');
 const { validatePreparedGoogleTarget } = require('./target-policy.cjs');
 const { UsageCapture } = require('./usage-capture.cjs');
 const { isGemini4Model, runGemini4Transport } = require('./gemini4-transport.cjs');
+const { supportsCacheControlModel } = require('./gemini4-models.cjs');
 const { buildUpstreamRequest, encodedModelSegment } = require('./upstream-proxy.cjs');
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -37,16 +38,25 @@ async function readRequestBody(request, maxBodyBytes) {
     return body;
 }
 
-// AI Studio takes its service tier in the body. Remove both spellings so an
-// existing tier cannot override the ticket.
-function withFlexServiceTier(body) {
+// AI Studio takes its service tier in the body, and Gemini 4 / Helium models
+// accept request-level cache_control opt-out in the top-level JSON body.
+// Remove both spellings so an existing field cannot override the ticket.
+function applyProxyBodyPolicies(body, { flex = false, disableCacheWrite = false } = {}) {
+    if (!flex && !disableCacheWrite) return body;
     let value;
     try { value = JSON.parse(body.toString('utf8')); } catch { /* Rejected below. */ }
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new PluginError(400, 'INVALID_GOOGLE_BODY', 'The Google AI Studio request must be a JSON object.');
+        throw new PluginError(400, 'INVALID_GOOGLE_BODY', 'The Google request must be a JSON object.');
     }
-    delete value.serviceTier;
-    value.service_tier = 'flex';
+    if (flex) {
+        delete value.serviceTier;
+        value.service_tier = 'flex';
+    }
+    if (disableCacheWrite) {
+        delete value.cacheControl;
+        delete value.cache_control;
+        value.cache_control = { mode: 'off' };
+    }
     return Buffer.from(JSON.stringify(value));
 }
 
@@ -203,6 +213,7 @@ function createProxyHandler({
                 tier: ticketData.tier,
                 region: ticketData.region,
                 stream: ticketData.stream,
+                ...(ticketData.cacheControl ? { cacheControl: ticketData.cacheControl } : {}),
             };
             usageReference = ticketData.usageReference;
 
@@ -247,7 +258,10 @@ function createProxyHandler({
             });
             readRequestBody(request, maxBodyBytes).then(body => {
                 if (clientGone || failureHandled) return;
-                const payload = ticketData.source === 'makersuite' && ticketData.tier === 'flex' ? withFlexServiceTier(body) : body;
+                const payload = applyProxyBodyPolicies(body, {
+                    flex: ticketData.source === 'makersuite' && ticketData.tier === 'flex',
+                    disableCacheWrite: ticketData.cacheControl === 'off' && supportsCacheControlModel(ticketData.model),
+                });
                 const { url, headers } = buildUpstreamRequest(target, ticketData, request.headers);
                 upstream = upstreamRequest(url, {
                     method: 'POST',

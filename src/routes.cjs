@@ -48,6 +48,8 @@ function registerRoutes(router, dependencies) {
                 credentialUsage: true,
                 nativeGemini4: Boolean(dependencies.loopbackTransport),
                 vertexMultiRegions: [...VERTEX_MULTI_REGIONS],
+                cacheControl: true,
+                cacheWritePricing: true,
                 dataBackups: Boolean(dependencies.dataBackups),
                 // Absent means the backend predates the panel updater; false
                 // means the caller is not an administrator.

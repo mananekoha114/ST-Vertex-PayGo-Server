@@ -17,12 +17,28 @@ const PLUGIN_ID = 'vertex-paygo';
 const PLUGIN_VERSION = '0.6.2';
 const COMPATIBLE_ST_RANGE = '>=1.16.0';
 const TIERS = Object.freeze(['standard', 'flex', 'priority']);
+const CACHE_CONTROLS = Object.freeze(['default', 'off']);
 const AUTH_MODES = Object.freeze(['express', 'full']);
 const USAGE_ORIGINS = Object.freeze(['chat', 'chat-background', 'background']);
 const USAGE_SCOPES = Object.freeze(['chat', 'credential', 'catalog']);
 const UNASSIGNED_CREDENTIAL_ID = '__unassigned__';
 
+const CALENDAR_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/u;
 const ISO_8601_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:[Zz]|([+-])(\d{2}):?(\d{2}))?)?$/u;
+
+function isCalendarDate(value) {
+    if (typeof value !== 'string') return false;
+    const match = CALENDAR_DATE_PATTERN.exec(value);
+    if (!match) return false;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month < 1 || month > 12) return false;
+    const date = new Date(Date.UTC(year, month - 1, day));
+    return date.getUTCFullYear() === year
+        && date.getUTCMonth() === month - 1
+        && date.getUTCDate() === day;
+}
 
 function requireCanonicalString(value, field, pattern, maxLength = 128) {
     if (typeof value !== 'string' || value.length === 0 || value.length > maxLength || value.trim() !== value || !pattern.test(value)) {
@@ -155,12 +171,23 @@ function validateUsageIds(rawIds, { maxIds = 50 } = {}) {
     return unique;
 }
 
+function validateCacheControl(value) {
+    if (value === undefined || value === null || value === '') return 'default';
+    if (typeof value !== 'string' || !CACHE_CONTROLS.includes(value)) {
+        throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid cacheControl.');
+    }
+    return value;
+}
+
 function validateUsagePrice(value) {
     if (value === undefined || value === null) return null;
     if (typeof value !== 'object' || Array.isArray(value)) {
         throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid usage price.');
     }
-    const allowed = new Set(['input', 'cachedInput', 'output', 'longContextThreshold', 'longInput', 'longCachedInput', 'longOutput']);
+    const allowed = new Set([
+        'input', 'cachedInput', 'cacheWriteInput', 'cacheWriteEffectiveFrom', 'cacheWriteMinTokens',
+        'output', 'longContextThreshold', 'longInput', 'longCachedInput', 'longOutput',
+    ]);
     if (Object.keys(value).some(key => !allowed.has(key))) {
         throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid usage price field.');
     }
@@ -170,6 +197,24 @@ function validateUsagePrice(value) {
         }
     }
     const result = { input: value.input, cachedInput: value.cachedInput, output: value.output };
+    if (value.cacheWriteInput !== undefined) {
+        if (!Number.isFinite(value.cacheWriteInput) || value.cacheWriteInput < 0) {
+            throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid usage price cacheWriteInput.');
+        }
+        result.cacheWriteInput = value.cacheWriteInput;
+    }
+    if (value.cacheWriteEffectiveFrom !== undefined) {
+        if (result.cacheWriteInput === undefined || !isCalendarDate(value.cacheWriteEffectiveFrom)) {
+            throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid usage price cacheWriteEffectiveFrom.');
+        }
+        result.cacheWriteEffectiveFrom = value.cacheWriteEffectiveFrom;
+    }
+    if (value.cacheWriteMinTokens !== undefined) {
+        if (result.cacheWriteInput === undefined || !Number.isSafeInteger(value.cacheWriteMinTokens) || value.cacheWriteMinTokens <= 0) {
+            throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid usage price cacheWriteMinTokens.');
+        }
+        result.cacheWriteMinTokens = value.cacheWriteMinTokens;
+    }
     if (value.longContextThreshold !== undefined) {
         if (!Number.isSafeInteger(value.longContextThreshold) || value.longContextThreshold <= 0) {
             throw new PluginError(400, 'INVALID_PREPARE_REQUEST', 'Invalid usage price longContextThreshold.');
@@ -266,6 +311,7 @@ function validatePreparePayload(body) {
         ? undefined : validateChatId(body.usageChatId);
     const usageOrigin = validateUsageOrigin(body.usageOrigin);
     const usagePrice = validateUsagePrice(body.usagePrice);
+    const cacheControl = validateCacheControl(body.cacheControl);
 
     return Object.freeze({
         protocolVersion: PROTOCOL_VERSION,
@@ -278,6 +324,7 @@ function validatePreparePayload(body) {
         stream: body.stream,
         tier,
         paygoOnly: body.paygoOnly,
+        cacheControl,
         expressProjectId,
         secretId,
         usageChatId,
@@ -288,6 +335,7 @@ function validatePreparePayload(body) {
 
 module.exports = {
     AUTH_MODES,
+    CACHE_CONTROLS,
     COMPATIBLE_ST_RANGE,
     PLUGIN_ID,
     PLUGIN_VERSION,
@@ -296,6 +344,7 @@ module.exports = {
     UNASSIGNED_CREDENTIAL_ID,
     USAGE_ORIGINS,
     USAGE_SCOPES,
+    validateCacheControl,
     validateChatId,
     validateCredentialId,
     validatePreparePayload,

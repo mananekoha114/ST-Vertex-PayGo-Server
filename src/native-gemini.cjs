@@ -6,7 +6,7 @@ const { Readable } = require('node:stream');
 const { inspect } = require('node:util');
 const { PluginError, asPluginError, errorPayload } = require('./errors.cjs');
 const { writeResponse } = require('./gemini4-transport.cjs');
-const { isGemini4Model, maxThinkingLevel, dropsMismatchedSignatures } = require('./gemini4-models.cjs');
+const { isGemini4Model, maxThinkingLevel, minThinkingLevel, dropsMismatchedSignatures } = require('./gemini4-models.cjs');
 const { sanitizeUsage } = require('./usage-capture.cjs');
 
 // Match the host's console body logs without exposing private transport metadata.
@@ -156,7 +156,8 @@ async function buildNativeGeminiBody(input, runtime) {
     const effort = String(input.reasoning_effort ?? '').toLowerCase();
     const suppressNativeThoughts = ['off', 'none', 'min', 'minimal'].includes(effort);
     const thinkingConfig = { includeThoughts: Boolean(input.include_reasoning) && !suppressNativeThoughts };
-    const level = { off: 'LOW', none: 'LOW', min: 'LOW', minimal: 'LOW', low: 'LOW', medium: 'MEDIUM', high: 'HIGH', max: maxThinkingLevel(input.model) }[effort];
+    const minLevel = minThinkingLevel(input.model);
+    const level = { off: minLevel, none: minLevel, min: minLevel, minimal: minLevel, low: 'LOW', medium: 'MEDIUM', high: 'HIGH', max: maxThinkingLevel(input.model) }[effort];
     if (level) thinkingConfig.thinkingLevel = level;
     // Lorebook entries, macros and message edits change earlier context between turns.
     if (dropsMismatchedSignatures(input.model, input.chat_completion_source)) thinkingConfig.prefixMismatchBehavior = 'DROP';
